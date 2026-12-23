@@ -32,8 +32,8 @@ start_service() {
 	recover_pending_net_adopt
 
 	# Yield if prplmesh is explicitly active, agent_disabled='1', or local
-	# zmeshd is already running as an active configured Controller.
-	local agent_disabled user_disabled bridge backend fttr_opt udp_port ctrl_en ctrl_role ctrl_state ctrl_ssid ctrl_psk fttr_slave auto_fttr
+	# zmeshd is an active configured Controller.
+	local agent_disabled user_disabled bridge backend fttr_opt udp_port ctrl_en ctrl_role ctrl_state ctrl_id ctrl_token fttr_slave auto_fttr
 	# Only yield when prplmesh is actually installed; stale UCI config in overlay must not disable zmesh-agent.
 	[ -x /etc/init.d/prplmesh ] && [ "$(uci -q get prplmesh.config.enabled 2>/dev/null || echo 0)" = "1" ] && return 0
 	agent_disabled=$(uci -q get zmesh.global.agent_disabled 2>/dev/null)
@@ -47,12 +47,18 @@ start_service() {
 		ctrl_en=$(uci -q get zmesh.global.enabled 2>/dev/null || echo 0)
 		ctrl_role=$(uci -q get zmesh.global.role 2>/dev/null || echo controller)
 		ctrl_state=$(uci -q get zmesh.global.onboard_state 2>/dev/null)
-		ctrl_ssid=$(uci -q get zmesh.global.ssid 2>/dev/null || echo ZMesh)
-		ctrl_psk=$(uci -q get zmesh.global.passphrase 2>/dev/null)
-		[ -n "$ctrl_psk" ] || ctrl_psk=$(uci -q get zmesh.global.key 2>/dev/null)
+		ctrl_id=$(uci -q get zmesh.global.controller_id 2>/dev/null)
+		ctrl_token=$(uci -q get zmesh.global.mesh_token 2>/dev/null)
 		fttr_slave=$(uci -q get zmesh.global.fttr_slave 2>/dev/null || echo 0)
 		if [ "$ctrl_en" = "1" ] && [ "$ctrl_role" != "agent" ] && [ "$fttr_slave" != "1" ]; then
-			if [ "$ctrl_state" = "configured" ] || [ -n "$ctrl_psk" ] || [ "$ctrl_ssid" != "ZMesh" ]; then
+			# A controller is "configured" only once it has an onboarded
+			# state, a controller identity or a generated mesh token. The
+			# factory passphrase / default SSID must not make the agent yield.
+			if [ "$ctrl_state" = "configured" ] || [ -n "$ctrl_id" ] || [ -n "$ctrl_token" ]; then
+				return 0
+			fi
+			# Mutual exclusion: never run next to a live zmeshd instance.
+			if pidof zmeshd >/dev/null 2>&1; then
 				return 0
 			fi
 		fi

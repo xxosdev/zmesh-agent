@@ -7,9 +7,12 @@
  */
 #include "zmesh_agent.h"
 
+#include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static void read_first_line(const char *path, char *out, size_t out_sz)
@@ -250,6 +253,67 @@ zmesh_err_t zmesh_agent_preempt(struct zmesh_agent_ctx *ag, bool restore,
 	return ops->preempt(restore, log_buf, log_sz);
 }
 
+static void run_uci_argv(const char *a1, const char *a2, const char *a3)
+{
+	pid_t pid;
+	int st;
+
+	pid = fork();
+	if (pid < 0)
+		return;
+	if (pid == 0) {
+		if (a3)
+			execlp("uci", "uci", a1, a2, a3, (char *)NULL);
+		else if (a2)
+			execlp("uci", "uci", a1, a2, (char *)NULL);
+		else
+			execlp("uci", "uci", a1, (char *)NULL);
+		_exit(127);
+	}
+	while (waitpid(pid, &st, 0) < 0 && errno == EINTR)
+		;
+}
+
+/*
+ * Write the delivered controller profile back into uci zmesh.global so
+ * LuCI (which reads uci) shows the real agent SSID / onboard state and
+ * the next role switch does not resurrect stale pre-onboarding values.
+ */
+static void sync_global_uci(const struct zmesh_agent_ctx *ag,
+			    const struct zmesh_intent_ir *intent)
+{
+	const char *dry = getenv("ZMESH_DRY_RUN");
+	char kv[160], mac_s[18];
+	uint8_t bm;
+
+	if (!ag || !intent || !intent->ssid[0])
+		return;
+	if (dry && strcmp(dry, "1") == 0)
+		return;
+	if (access("/etc/config/zmesh", F_OK) != 0 || access("/sbin/uci", X_OK) != 0)
+		return;
+	bm = intent->band_mask;
+	if (bm == 0U || (bm & 0x01U) != 0U) {
+		(void)snprintf(kv, sizeof(kv), "zmesh.global.ssid=%s", intent->ssid);
+		run_uci_argv("set", kv, NULL);
+	}
+	if (bm == 0U || (bm & 0x06U) != 0U) {
+		(void)snprintf(kv, sizeof(kv), "zmesh.global.ssid_5g=%s", intent->ssid);
+		run_uci_argv("set", kv, NULL);
+	}
+	if ((bm & 0x04U) != 0U) {
+		(void)snprintf(kv, sizeof(kv), "zmesh.global.ssid_5gh=%s", intent->ssid);
+		run_uci_argv("set", kv, NULL);
+	}
+	run_uci_argv("set", "zmesh.global.onboard_state=configured", NULL);
+	if (!zmesh_mac_is_zero(ag->controller_mac)) {
+		zmesh_format_mac(ag->controller_mac, mac_s);
+		(void)snprintf(kv, sizeof(kv), "zmesh.global.controller_id=%s", mac_s);
+		run_uci_argv("set", kv, NULL);
+	}
+	run_uci_argv("commit", "zmesh", NULL);
+}
+
 zmesh_err_t zmesh_agent_apply_intent(struct zmesh_agent_ctx *ag,
 				     const struct zmesh_intent_ir *intent,
 				     char *log_buf, size_t log_sz)
@@ -272,6 +336,7 @@ zmesh_err_t zmesh_agent_apply_intent(struct zmesh_agent_ctx *ag,
 		ag->configured = true;
 		ag->controller_new = false;
 		ag->config_due = false;
+		sync_global_uci(ag, intent);
 		(void)zmesh_agent_refresh_telemetry(ag);
 	}
 	return rc;
@@ -713,13 +778,30 @@ static zmesh_err_t handle_ext_vendor_cmd(struct zmesh_agent_ctx *ag,
 					 uint8_t *reply_buf, size_t reply_cap,
 					 size_t *reply_len)
 {
-	const uint8_t *p_int, *p_2pc, *p_roam;
-	size_t int_len = 0U, tpc_len = 0U, roam_len = 0U;
+	const uint8_t *p_int, *p_2pc, *p_roam, *p_rej;
+	size_t int_len = 0U, tpc_len = 0U, roam_len = 0U, rej_len = 0U;
 	struct zmesh_intent_ir intent;
 	struct zmesh_ext_2pc_msg tpc;
 	struct zmesh_roam_req_ir roam;
 	bool has_2pc = false;
 	char log_buf[128];
+
+	/* Controller refused our WSC M1: surface the reason in status.json
+	 * and last_log so the user knows to open pairing on the controller. */
+	p_rej = zmesh_ext_find_sub(tlvs, ZMESH_EXT_SUB_WSC_REJECT, NULL, &rej_len);
+	if (p_rej && rej_len >= 2U) {
+		if (!ag->controller_pinned ||
+		    memcmp(src_mac, ag->controller_mac, 6U) == 0) {
+			const char *rs = (p_rej[0] == 1U) ? "pairing_closed" :
+					 ((p_rej[0] == 2U) ? "no_profile" : "rejected");
+			ag->pairing_required = (p_rej[0] == 1U);
+			(void)snprintf(ag->last_reject, sizeof(ag->last_reject), "%s", rs);
+			(void)snprintf(ag->last_log, sizeof(ag->last_log),
+				       "controller rejected WSC M1: %s%s (open pairing on controller)",
+				       rs, p_rej[1] ? ", wps_gate_1905=1" : "");
+		}
+		return ZMESH_OK;
+	}
 
 	if (ag->ext_psk_len > 0U) {
 		uint32_t new_seq = 0U;
@@ -1238,6 +1320,8 @@ zmesh_err_t zmesh_agent_handle_cmdu(struct zmesh_agent_ctx *ag,
 			return ZMESH_ERR_PARSE;
 		if (applied == 0U)
 			return last_err;
+		ag->pairing_required = false;
+		ag->last_reject[0] = '\0';
 		zmesh_wsc_session_clear(&ag->wsc);
 		return ZMESH_OK;
 	}
@@ -1417,7 +1501,7 @@ size_t zmesh_agent_list_backends_json(const struct zmesh_agent_ctx *ag,
 size_t zmesh_agent_dump_status_json(const struct zmesh_agent_ctx *ag,
 				    char *out, size_t out_sz)
 {
-	char al_s[18], ctrl_s[18], elog[192], emod[96];
+	char al_s[18], ctrl_s[18], elog[192], emod[96], erej[64];
 	size_t pos = 0U, i;
 	int n;
 
@@ -1427,10 +1511,12 @@ size_t zmesh_agent_dump_status_json(const struct zmesh_agent_ctx *ag,
 	zmesh_format_mac(ag->controller_mac, ctrl_s);
 	zmesh_json_escape(elog, sizeof(elog), ag->last_log);
 	zmesh_json_escape(emod, sizeof(emod), ag->model);
+	zmesh_json_escape(erej, sizeof(erej), ag->last_reject);
 
 	n = snprintf(out, out_sz,
 		     "{\"al_mac\":\"%s\",\"controller_mac\":\"%s\","
 		     "\"controller_pinned\":%s,\"configured\":%s,"
+		     "\"pairing_required\":%s,\"last_reject\":\"%s\","
 		     "\"proto_mode\":\"%s\",\"backend\":\"%s\",\"model\":\"%s\","
 		     "\"pending_2pc\":%s,\"pending_tx_id\":%u,"
 		     "\"rx_frames\":%llu,\"tx_frames\":%llu,\"wsc_completed\":%llu,"
@@ -1440,6 +1526,7 @@ size_t zmesh_agent_dump_status_json(const struct zmesh_agent_ctx *ag,
 		     al_s, ctrl_s,
 		     ag->controller_pinned ? "true" : "false",
 		     ag->configured ? "true" : "false",
+		     ag->pairing_required ? "true" : "false", erej,
 		     (ag->proto_mode == ZMESH_PROTO_MODE_ZMESH_EXT) ? "zmesh_ext" : "easymesh_std",
 		     ag->active_backend, emod,
 		     ag->pending_2pc_armed ? "true" : "false",

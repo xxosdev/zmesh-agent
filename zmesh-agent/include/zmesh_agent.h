@@ -91,6 +91,9 @@ struct zmesh_agent_ctx {
 	bool                                  config_due;           /* our config may be old, ask again */
 	uint64_t                              config_due_ms;        /* since when */
 	bool                                  configured;
+	/* Last M1 admission rejection pushed by the controller (0x0D) */
+	bool                                  pairing_required;
+	char                                  last_reject[32];
 	bool                                  verbose;
 	char                                  lan_bridge[16];
 	char                                  work_dir[96];

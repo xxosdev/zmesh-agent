@@ -112,4 +112,10 @@ define Package/zmesh-agent/install
 	$(INSTALL_BIN) ./files/zmesh-agent.init $(1)/etc/init.d/zmesh-agent
 endef
 
+define Package/zmesh-agent/postinst
+#!/bin/sh
+[ -n "$${IPKG_INSTROOT}" ] || [ ! -x /etc/init.d/zmesh-agent ] || /etc/init.d/zmesh-agent enable
+exit 0
+endef
+
 $(eval $(call BuildPackage,zmesh-agent))
