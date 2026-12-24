@@ -894,6 +894,41 @@ static bool agent_led_attr_skip(const char *nm)
 	       strcmp(nm, "power") == 0;
 }
 
+static void agent_led_snapshot_attr(FILE *fp, const char *led,
+				    const char *rel, const char *path, int depth)
+{
+	char val[64], *vp;
+	DIR *sd;
+	struct dirent *se;
+
+	if (depth > 2 || access(path, W_OK) != 0)
+		return;
+	if (agent_read_str_file(path, val, sizeof(val))) {
+		if (!val[0])
+			return;
+		for (vp = val; *vp; ++vp) {
+			if (*vp == '\t' || *vp == '\n' || *vp == '\r')
+				*vp = ' ';
+		}
+		fprintf(fp, "A\t%s\t%s\t%s\n", led, rel, val);
+		return;
+	}
+	/* Trigger attribute directory (e.g. usbport's ports/<port> files). */
+	sd = opendir(path);
+	if (!sd)
+		return;
+	while ((se = readdir(sd)) != NULL) {
+		char cpath[256], crel[96];
+
+		if (se->d_name[0] == '.')
+			continue;
+		(void)snprintf(cpath, sizeof(cpath), "%.160s/%.60s", path, se->d_name);
+		(void)snprintf(crel, sizeof(crel), "%.60s/%.31s", rel, se->d_name);
+		agent_led_snapshot_attr(fp, led, crel, cpath, depth + 1);
+	}
+	closedir(sd);
+}
+
 /*
  * Snapshot the complete per-LED state before turning panel LEDs off:
  *   L <led> <active-trigger> <brightness>
@@ -938,22 +973,14 @@ static void agent_led_snapshot_capture(const char *snap)
 			if (!ad)
 				continue;
 			while ((ae = readdir(ad)) != NULL) {
-				char apath[256], val[64];
-				char *vp;
+				char apath[256];
 
 				if (ae->d_name[0] == '.' || agent_led_attr_skip(ae->d_name))
 					continue;
 				(void)snprintf(apath, sizeof(apath), "%.160s/%.60s",
 					       ldir, ae->d_name);
-				if (access(apath, W_OK) != 0)
-					continue;
-				if (!agent_read_str_file(apath, val, sizeof(val)) || !val[0])
-					continue;
-				for (vp = val; *vp; ++vp) {
-					if (*vp == '\t' || *vp == '\n' || *vp == '\r')
-						*vp = ' ';
-				}
-				fprintf(fp, "A\t%s\t%s\t%s\n", de->d_name, ae->d_name, val);
+				agent_led_snapshot_attr(fp, de->d_name, ae->d_name,
+							apath, 0);
 			}
 			closedir(ad);
 		}
@@ -1053,12 +1080,17 @@ static void agent_led_restore_brightness(const char *snap)
 
 static void agent_led_restore_snapshot(const char *snap)
 {
-	/* Order matters: activate trigger -> restore trigger attrs (device_name
-	 * first, then link/tx/rx/ports/etc.) -> restore brightness. */
+	/*
+	 * All triggers are currently "none" (apply_all/off or locate child).
+	 * Restore brightness first (writing brightness while a netdev trigger is
+	 * active resets the trigger to none on some kernels), then activate the
+	 * original triggers, then restore trigger attrs (device_name first, then
+	 * link/tx/rx/ports/...). Do not write brightness again afterwards.
+	 */
+	agent_led_restore_brightness(snap);
 	(void)agent_led_restore_pass(snap, 'L', false);
 	(void)agent_led_restore_pass(snap, 'A', true);
 	(void)agent_led_restore_pass(snap, 'A', false);
-	agent_led_restore_brightness(snap);
 }
 
 static void agent_led_locate_child(const char *snap, unsigned int secs)
