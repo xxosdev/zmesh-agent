@@ -881,6 +881,28 @@ static void agent_led_trigger_active(const char *name, char *out, size_t out_sz)
 	}
 }
 
+static bool agent_led_attr_skip(const char *nm)
+{
+	if (!nm)
+		return true;
+	return strcmp(nm, "brightness") == 0 ||
+	       strcmp(nm, "trigger") == 0 ||
+	       strcmp(nm, "max_brightness") == 0 ||
+	       strcmp(nm, "uevent") == 0 ||
+	       strcmp(nm, "device") == 0 ||
+	       strcmp(nm, "subsystem") == 0 ||
+	       strcmp(nm, "power") == 0;
+}
+
+/*
+ * Snapshot the complete per-LED state before turning panel LEDs off:
+ *   L <led> <active-trigger> <brightness>
+ *   A <led> <trigger-attribute> <value>
+ * Trigger attributes (netdev device_name/link/tx/rx/interval, usbport ports,
+ * etc.) are required to re-activate the original trigger correctly; writing
+ * only the trigger name would leave the LED stuck at trigger=none and make
+ * every LED light up on restore.
+ */
 static void agent_led_snapshot_capture(const char *snap)
 {
 	DIR *d;
@@ -895,18 +917,45 @@ static void agent_led_snapshot_capture(const char *snap)
 	d = opendir("/sys/class/leds");
 	if (d) {
 		while ((de = readdir(d)) != NULL) {
-			char path[192], trig[64], bright[32];
+			char lpath[192], ldir[192], trig[64], bright[32];
+			DIR *ad;
+			struct dirent *ae;
+
 			if (de->d_name[0] == '.' || agent_led_name_exempt(de->d_name))
 				continue;
-			(void)snprintf(path, sizeof(path),
+			(void)snprintf(lpath, sizeof(lpath),
 				       "/sys/class/leds/%.60s/brightness", de->d_name);
-			if (access(path, F_OK) != 0)
+			if (access(lpath, F_OK) != 0)
 				continue;
 			agent_led_trigger_active(de->d_name, trig, sizeof(trig));
-			if (!agent_read_str_file(path, bright, sizeof(bright)))
+			if (!agent_read_str_file(lpath, bright, sizeof(bright)))
 				(void)snprintf(bright, sizeof(bright), "0");
-			fprintf(fp, "%s\t%s\t%s\n", de->d_name,
+			fprintf(fp, "L\t%s\t%s\t%s\n", de->d_name,
 				trig[0] ? trig : "none", bright);
+
+			(void)snprintf(ldir, sizeof(ldir), "/sys/class/leds/%.60s", de->d_name);
+			ad = opendir(ldir);
+			if (!ad)
+				continue;
+			while ((ae = readdir(ad)) != NULL) {
+				char apath[256], val[64];
+				char *vp;
+
+				if (ae->d_name[0] == '.' || agent_led_attr_skip(ae->d_name))
+					continue;
+				(void)snprintf(apath, sizeof(apath), "%.160s/%.60s",
+					       ldir, ae->d_name);
+				if (access(apath, W_OK) != 0)
+					continue;
+				if (!agent_read_str_file(apath, val, sizeof(val)) || !val[0])
+					continue;
+				for (vp = val; *vp; ++vp) {
+					if (*vp == '\t' || *vp == '\n' || *vp == '\r')
+						*vp = ' ';
+				}
+				fprintf(fp, "A\t%s\t%s\t%s\n", de->d_name, ae->d_name, val);
+			}
+			closedir(ad);
 		}
 		closedir(d);
 	}
@@ -942,34 +991,74 @@ static void agent_led_apply_all(bool on)
 	closedir(d);
 }
 
-static void agent_led_restore_snapshot(const char *snap)
+static bool agent_led_restore_pass(const char *snap, char tag, bool only_devname)
 {
 	FILE *fp = fopen(snap, "r");
-	char line[192];
+	char line[256];
+
+	if (!fp)
+		return false;
+	while (fgets(line, sizeof(line), fp)) {
+		char name[64], key[64], val[64], path[192];
+		int n;
+
+		if (tag == 'L')
+			n = sscanf(line, "L\t%63[^\t]\t%63[^\t]\t%63[^\n]",
+				   name, key, val);
+		else
+			n = sscanf(line, "A\t%63[^\t]\t%63[^\t]\t%63[^\n]",
+				   name, key, val);
+		if (n != 3)
+			continue;
+		if (tag == 'L') {
+			/* key = trigger, val = brightness */
+			if (strcmp(key, "none") != 0) {
+				(void)snprintf(path, sizeof(path),
+					       "/sys/class/leds/%.60s/trigger", name);
+				agent_write_str_file(path, key);
+			}
+		} else {
+			bool is_devname = (strcmp(key, "device_name") == 0);
+
+			if (only_devname != is_devname)
+				continue;
+			(void)snprintf(path, sizeof(path),
+				       "/sys/class/leds/%.60s/%.60s", name, key);
+			agent_write_str_file(path, val);
+		}
+	}
+	fclose(fp);
+	return true;
+}
+
+static void agent_led_restore_brightness(const char *snap)
+{
+	FILE *fp = fopen(snap, "r");
+	char line[256];
 
 	if (!fp)
 		return;
 	while (fgets(line, sizeof(line), fp)) {
-		char *t1, *t2, path[192];
-		line[strcspn(line, "\r\n")] = '\0';
-		t1 = strchr(line, '\t');
-		if (!t1)
+		char name[64], trig[64], bright[64], path[192];
+
+		if (sscanf(line, "L\t%63[^\t]\t%63[^\t]\t%63[^\n]",
+			   name, trig, bright) != 3)
 			continue;
-		*t1++ = '\0';
-		t2 = strchr(t1, '\t');
-		if (!t2)
-			continue;
-		*t2++ = '\0';
-		if (t1[0] && strcmp(t1, "none") != 0) {
-			(void)snprintf(path, sizeof(path),
-				       "/sys/class/leds/%.60s/trigger", line);
-			agent_write_str_file(path, t1);
-		}
 		(void)snprintf(path, sizeof(path),
-			       "/sys/class/leds/%.60s/brightness", line);
-		agent_write_str_file(path, t2);
+			       "/sys/class/leds/%.60s/brightness", name);
+		agent_write_str_file(path, bright);
 	}
 	fclose(fp);
+}
+
+static void agent_led_restore_snapshot(const char *snap)
+{
+	/* Order matters: activate trigger -> restore trigger attrs (device_name
+	 * first, then link/tx/rx/ports/etc.) -> restore brightness. */
+	(void)agent_led_restore_pass(snap, 'L', false);
+	(void)agent_led_restore_pass(snap, 'A', true);
+	(void)agent_led_restore_pass(snap, 'A', false);
+	agent_led_restore_brightness(snap);
 }
 
 static void agent_led_locate_child(const char *snap, unsigned int secs)
