@@ -112,7 +112,11 @@ typedef enum {
 	ZMESH_EXT_SUB_NEIGHBOR_LIST = 0x0A,
 	ZMESH_EXT_SUB_FT_CONFIG     = 0x0B,
 	ZMESH_EXT_SUB_RADIO_CFG     = 0x0C,
-	ZMESH_EXT_SUB_WSC_REJECT    = 0x0D
+	ZMESH_EXT_SUB_WSC_REJECT    = 0x0D,
+	ZMESH_EXT_SUB_LED_CTRL      = 0x0E,
+	ZMESH_EXT_SUB_NODE_REBOOT   = 0x0F,
+	ZMESH_EXT_SUB_FW_UPGRADE    = 0x10,
+	ZMESH_EXT_SUB_FW_STATUS     = 0x11
 } zmesh_ext_subtype_t;
 
 #define ZMESH_EXT_CAP_EASYMESH_R2       (1U << 0)
@@ -125,6 +129,10 @@ typedef enum {
 #define ZMESH_EXT_CAP_CONTROLLER_READY  (1U << 7)
 /* Agent takes one WSC TLV per band in an M2 (RF Bands of the TLV) */
 #define ZMESH_EXT_CAP_WSC_PER_BAND      (1U << 8)
+#define ZMESH_EXT_CAP_LED               (1U << 9)
+#define ZMESH_EXT_CAP_LOCATE            (1U << 10)
+#define ZMESH_EXT_CAP_REBOOT            (1U << 11)
+#define ZMESH_EXT_CAP_FW_UPGRADE        (1U << 12)
 
 typedef enum {
 	ZMESH_2PC_PREPARE  = 1,
@@ -165,6 +173,7 @@ struct zmesh_ext_caps_msg {
 	uint8_t  role;
 	uint8_t  proto_mode;
 	char     backend_id[32];
+	char     fw_ver[48];
 };
 
 struct zmesh_ext_2pc_msg {
@@ -319,6 +328,26 @@ zmesh_err_t zmesh_ext_put_roam(struct zmesh_cmdu_writer *w,
 			       const struct zmesh_roam_req_ir *req, uint8_t flags);
 zmesh_err_t zmesh_ext_put_telemetry(struct zmesh_cmdu_writer *w,
 				    const struct zmesh_ext_telemetry_msg *tel, uint8_t flags);
+zmesh_err_t zmesh_ext_put_led_ctrl(struct zmesh_cmdu_writer *w, uint8_t mode,
+				   uint16_t seconds, uint8_t flags);
+zmesh_err_t zmesh_ext_put_node_reboot(struct zmesh_cmdu_writer *w, uint8_t delay_sec,
+				      uint8_t flags);
+zmesh_err_t zmesh_ext_put_fw_upgrade(struct zmesh_cmdu_writer *w, uint8_t keep_cfg,
+				     uint32_t size, const uint8_t sha256[32],
+				     const char *url, uint8_t flags);
+zmesh_err_t zmesh_ext_put_fw_status(struct zmesh_cmdu_writer *w, uint8_t stage,
+				    uint8_t err_code, const char *msg, uint8_t flags);
+bool zmesh_ext_parse_led_ctrl(const uint8_t *payload, size_t len,
+			      uint8_t *mode_out, uint16_t *seconds_out);
+bool zmesh_ext_parse_node_reboot(const uint8_t *payload, size_t len,
+				 uint8_t *delay_out);
+zmesh_err_t zmesh_ext_parse_fw_upgrade(const uint8_t *payload, size_t len,
+				       uint8_t *keep_out, uint32_t *size_out,
+				       uint8_t sha_out[32], char *url_out, size_t url_cap);
+bool zmesh_ext_parse_fw_status(const uint8_t *payload, size_t len,
+			       uint8_t *stage_out, uint8_t *err_out,
+			       char *msg_out, size_t msg_cap);
+void zmesh_read_os_version(char *out, size_t out_sz);
 zmesh_err_t zmesh_ext_put_ports(struct zmesh_cmdu_writer *w,
 				const struct zmesh_port_ir *ports,
 				size_t port_count, uint8_t flags);

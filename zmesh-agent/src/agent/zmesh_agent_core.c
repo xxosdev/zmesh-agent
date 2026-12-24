@@ -7,11 +7,14 @@
  */
 #include "zmesh_agent.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -54,6 +57,7 @@ void zmesh_agent_init(struct zmesh_agent_ctx *ag,
 	if (!ag)
 		return;
 	memset(ag, 0, sizeof(*ag));
+	zmesh_read_os_version(ag->fw_ver, sizeof(ag->fw_ver));
 	ag->al_mac[0] = 0x02U;
 	ag->al_mac[1] = 0x5AU;
 	ag->al_mac[2] = 0x4DU;
@@ -612,6 +616,49 @@ void zmesh_agent_tick(struct zmesh_agent_ctx *ag, uint64_t now_ms)
 
 /* ---------------- Dual-Mode Protocol Engine ---------------- */
 
+static bool agent_led_name_exempt(const char *nm)
+{
+	if (!nm)
+		return true;
+	if (strstr(nm, "los"))
+		return true;
+	if (strncmp(nm, "red:", 4U) == 0)
+		return true;
+	return false;
+}
+
+static bool agent_has_panel_leds(void)
+{
+	DIR *d = opendir("/sys/class/leds");
+	struct dirent *de;
+	bool found = false;
+
+	if (!d)
+		return false;
+	while ((de = readdir(d)) != NULL) {
+		char path[160];
+		if (de->d_name[0] == '.' || agent_led_name_exempt(de->d_name))
+			continue;
+		(void)snprintf(path, sizeof(path), "/sys/class/leds/%.60s/brightness",
+			       de->d_name);
+		if (access(path, F_OK) == 0) {
+			found = true;
+			break;
+		}
+	}
+	closedir(d);
+	return found;
+}
+
+static bool agent_has_fw_upgrade(void)
+{
+	if (access("/sbin/sysupgrade", X_OK) != 0)
+		return false;
+	return access("/usr/bin/wget", X_OK) == 0 ||
+	       access("/usr/bin/uclient-fetch", X_OK) == 0 ||
+	       access("/usr/bin/curl", X_OK) == 0;
+}
+
 uint32_t zmesh_agent_local_ext_caps(const struct zmesh_agent_ctx *ag)
 {
 	uint32_t caps = ZMESH_EXT_CAP_EASYMESH_R2 |
@@ -619,9 +666,14 @@ uint32_t zmesh_agent_local_ext_caps(const struct zmesh_agent_ctx *ag)
 			ZMESH_EXT_CAP_2PC_ROLLBACK |
 			ZMESH_EXT_CAP_ROAM_STEER |
 			ZMESH_EXT_CAP_MULTI_SSID_VLAN |
-			ZMESH_EXT_CAP_UDP_FALLBACK;
+			ZMESH_EXT_CAP_UDP_FALLBACK |
+			ZMESH_EXT_CAP_REBOOT;
 
 	(void)ag;
+	if (agent_has_panel_leds())
+		caps |= ZMESH_EXT_CAP_LED | ZMESH_EXT_CAP_LOCATE;
+	if (agent_has_fw_upgrade())
+		caps |= ZMESH_EXT_CAP_FW_UPGRADE;
 #ifndef ZMESH_NO_WSC
 	/* Each WSC TLV of an M2 is applied to the radios of its RF Bands */
 	caps |= ZMESH_EXT_CAP_WSC_M1M2 | ZMESH_EXT_CAP_WSC_PER_BAND;
@@ -638,6 +690,7 @@ static void fill_local_ext_caps(const struct zmesh_agent_ctx *ag,
 	out->proto_mode  = (uint8_t)ag->proto_mode;
 	(void)snprintf(out->backend_id, sizeof(out->backend_id), "%s",
 		       ag->active_backend[0] ? ag->active_backend : "none");
+	(void)snprintf(out->fw_ver, sizeof(out->fw_ver), "%s", ag->fw_ver);
 }
 
 static void fill_local_telemetry(const struct zmesh_agent_ctx *ag,
@@ -710,6 +763,9 @@ static void check_peer_ext_upgrade(struct zmesh_agent_ctx *ag,
 	if (!p || zmesh_ext_parse_caps(p, plen, &peer_caps) != ZMESH_OK)
 		return;
 	ag->controller_ext_caps = peer_caps.caps_bitmap;
+	if (peer_caps.fw_ver[0])
+		(void)snprintf(ag->controller_fw, sizeof(ag->controller_fw), "%s",
+			       peer_caps.fw_ver);
 	if ((peer_caps.caps_bitmap & ZMESH_EXT_CAP_CONTROLLER_READY) != 0U) {
 		if (ag->proto_mode != ZMESH_PROTO_MODE_ZMESH_EXT) {
 			ag->proto_mode = ZMESH_PROTO_MODE_ZMESH_EXT;
@@ -767,6 +823,446 @@ static zmesh_err_t apply_ext_band_intent(struct zmesh_agent_ctx *ag,
 	return zmesh_agent_apply_intent(ag, &band_intent, log_buf, log_sz);
 }
 
+
+static bool agent_read_str_file(const char *path, char *out, size_t out_sz)
+{
+	FILE *fp;
+	size_t n;
+
+	if (!out || out_sz == 0U)
+		return false;
+	out[0] = '\0';
+	fp = fopen(path, "r");
+	if (!fp)
+		return false;
+	if (!fgets(out, (int)out_sz, fp)) {
+		fclose(fp);
+		out[0] = '\0';
+		return false;
+	}
+	fclose(fp);
+	n = strlen(out);
+	while (n > 0U && (out[n - 1U] == '\n' || out[n - 1U] == '\r'))
+		out[--n] = '\0';
+	return true;
+}
+
+static void agent_write_str_file(const char *path, const char *val)
+{
+	FILE *fp = fopen(path, "w");
+	if (!fp)
+		return;
+	if (val)
+		(void)fputs(val, fp);
+	fclose(fp);
+}
+
+static void agent_led_trigger_active(const char *name, char *out, size_t out_sz)
+{
+	char path[192], buf[192];
+	char *lb, *rb;
+
+	if (!out || out_sz == 0U)
+		return;
+	out[0] = '\0';
+	(void)snprintf(path, sizeof(path), "/sys/class/leds/%.60s/trigger", name);
+	if (!agent_read_str_file(path, buf, sizeof(buf)))
+		return;
+	lb = strchr(buf, '[');
+	rb = lb ? strchr(lb, ']') : NULL;
+	if (lb && rb && rb > lb + 1) {
+		size_t n = (size_t)(rb - lb - 1);
+		if (n >= out_sz)
+			n = out_sz - 1U;
+		memcpy(out, lb + 1, n);
+		out[n] = '\0';
+	} else {
+		(void)snprintf(out, out_sz, "%.*s", (int)(out_sz - 1U), buf);
+	}
+}
+
+static void agent_led_snapshot_capture(const char *snap)
+{
+	DIR *d;
+	struct dirent *de;
+	FILE *fp;
+
+	if (access(snap, F_OK) == 0)
+		return;
+	fp = fopen(snap, "w");
+	if (!fp)
+		return;
+	d = opendir("/sys/class/leds");
+	if (d) {
+		while ((de = readdir(d)) != NULL) {
+			char path[192], trig[64], bright[32];
+			if (de->d_name[0] == '.' || agent_led_name_exempt(de->d_name))
+				continue;
+			(void)snprintf(path, sizeof(path),
+				       "/sys/class/leds/%.60s/brightness", de->d_name);
+			if (access(path, F_OK) != 0)
+				continue;
+			agent_led_trigger_active(de->d_name, trig, sizeof(trig));
+			if (!agent_read_str_file(path, bright, sizeof(bright)))
+				(void)snprintf(bright, sizeof(bright), "0");
+			fprintf(fp, "%s\t%s\t%s\n", de->d_name,
+				trig[0] ? trig : "none", bright);
+		}
+		closedir(d);
+	}
+	fclose(fp);
+}
+
+static void agent_led_apply_all(bool on)
+{
+	DIR *d = opendir("/sys/class/leds");
+	struct dirent *de;
+
+	if (!d)
+		return;
+	while ((de = readdir(d)) != NULL) {
+		char path[192], mb[32];
+		if (de->d_name[0] == '.' || agent_led_name_exempt(de->d_name))
+			continue;
+		(void)snprintf(path, sizeof(path), "/sys/class/leds/%.60s/brightness",
+			       de->d_name);
+		if (access(path, F_OK) != 0)
+			continue;
+		(void)snprintf(path, sizeof(path),
+			       "/sys/class/leds/%.60s/max_brightness", de->d_name);
+		if (!agent_read_str_file(path, mb, sizeof(mb)) || !mb[0])
+			(void)snprintf(mb, sizeof(mb), "1");
+		(void)snprintf(path, sizeof(path), "/sys/class/leds/%.60s/trigger",
+			       de->d_name);
+		agent_write_str_file(path, "none");
+		(void)snprintf(path, sizeof(path), "/sys/class/leds/%.60s/brightness",
+			       de->d_name);
+		agent_write_str_file(path, on ? mb : "0");
+	}
+	closedir(d);
+}
+
+static void agent_led_restore_snapshot(const char *snap)
+{
+	FILE *fp = fopen(snap, "r");
+	char line[192];
+
+	if (!fp)
+		return;
+	while (fgets(line, sizeof(line), fp)) {
+		char *t1, *t2, path[192];
+		line[strcspn(line, "\r\n")] = '\0';
+		t1 = strchr(line, '\t');
+		if (!t1)
+			continue;
+		*t1++ = '\0';
+		t2 = strchr(t1, '\t');
+		if (!t2)
+			continue;
+		*t2++ = '\0';
+		if (t1[0] && strcmp(t1, "none") != 0) {
+			(void)snprintf(path, sizeof(path),
+				       "/sys/class/leds/%.60s/trigger", line);
+			agent_write_str_file(path, t1);
+		}
+		(void)snprintf(path, sizeof(path),
+			       "/sys/class/leds/%.60s/brightness", line);
+		agent_write_str_file(path, t2);
+	}
+	fclose(fp);
+}
+
+static void agent_led_locate_child(const char *snap, unsigned int secs)
+{
+	unsigned int cycles = secs * 4U;
+	unsigned int i;
+	bool on = true;
+
+	setsid();
+	if (cycles < 4U)
+		cycles = 4U;
+	for (i = 0U; i < cycles; ++i) {
+		agent_led_apply_all(on);
+		on = !on;
+		usleep(250000U);
+	}
+	agent_led_restore_snapshot(snap);
+	(void)unlink(snap);
+	_exit(0);
+}
+
+static zmesh_err_t agent_led_ctrl(const struct zmesh_agent_ctx *ag, uint8_t mode,
+				  uint16_t secs, char *log, size_t log_sz)
+{
+	char snap[128], pidp[128], pidbuf[32];
+	pid_t pid;
+
+	if (!agent_has_panel_leds()) {
+		if (log && log_sz)
+			(void)snprintf(log, log_sz, "led: no panel leds");
+		return ZMESH_ERR_UNSUPPORTED;
+	}
+	(void)snprintf(snap, sizeof(snap), "%s/led-snap", ag->work_dir);
+	(void)snprintf(pidp, sizeof(pidp), "%s/led-locate.pid", ag->work_dir);
+	if (mode == 2U) {
+		if (agent_read_str_file(pidp, pidbuf, sizeof(pidbuf))) {
+			pid_t old = (pid_t)strtol(pidbuf, NULL, 10);
+			if (old > 1)
+				(void)kill(old, SIGTERM);
+		}
+		agent_led_snapshot_capture(snap);
+		if (secs == 0U)
+			secs = 8U;
+		if (secs > 60U)
+			secs = 60U;
+		pid = fork();
+		if (pid == 0)
+			agent_led_locate_child(snap, secs);
+		if (pid > 0) {
+			char pb[24];
+			(void)snprintf(pb, sizeof(pb), "%ld\n", (long)pid);
+			agent_write_str_file(pidp, pb);
+			if (log && log_sz)
+				(void)snprintf(log, log_sz, "led: locate blink %us", (unsigned)secs);
+			return ZMESH_OK;
+		}
+		return ZMESH_ERR_IO;
+	}
+	agent_led_snapshot_capture(snap);
+	agent_led_apply_all(mode == 1U);
+	if (log && log_sz)
+		(void)snprintf(log, log_sz, "led: %s", (mode == 1U) ? "on" : "off");
+	return ZMESH_OK;
+}
+
+static int agent_run_exec_wait(char *const argv[])
+{
+	pid_t pid;
+	int st;
+
+	pid = fork();
+	if (pid < 0)
+		return -1;
+	if (pid == 0) {
+		int fd = open("/dev/null", O_RDWR);
+		if (fd >= 0) {
+			(void)dup2(fd, STDIN_FILENO);
+			(void)dup2(fd, STDOUT_FILENO);
+			(void)dup2(fd, STDERR_FILENO);
+			if (fd > 2)
+				(void)close(fd);
+		}
+		execvp(argv[0], argv);
+		_exit(127);
+	}
+	while (waitpid(pid, &st, 0) < 0 && errno == EINTR)
+		;
+	if (WIFEXITED(st))
+		return WEXITSTATUS(st);
+	return 1;
+}
+
+static void agent_reboot_node(uint8_t delay_sec)
+{
+	pid_t pid;
+
+	sync();
+	pid = fork();
+	if (pid != 0)
+		return;
+	setsid();
+	sleep(delay_sec ? delay_sec : 1U);
+	if (access("/sbin/reboot", X_OK) == 0)
+		execl("/sbin/reboot", "reboot", (char *)NULL);
+	execl("/bin/busybox", "busybox", "reboot", (char *)NULL);
+	_exit(127);
+}
+
+static bool agent_sha256_file(const char *path, uint8_t out[32])
+{
+	struct zmesh_hash256_state hs;
+	uint8_t buf[512];
+	FILE *fp;
+	size_t n;
+
+	fp = fopen(path, "rb");
+	if (!fp)
+		return false;
+	zmesh_hash256_reset(&hs);
+	while ((n = fread(buf, 1U, sizeof(buf), fp)) > 0U)
+		zmesh_hash256_feed(&hs, buf, n);
+	fclose(fp);
+	zmesh_hash256_finish(&hs, out);
+	return true;
+}
+
+static void agent_fw_set_state(struct zmesh_agent_ctx *ag, uint8_t stage,
+			       uint8_t err, const char *msg)
+{
+	ag->upgrade_stage = stage;
+	ag->upgrade_err = err;
+	(void)snprintf(ag->upgrade_msg, sizeof(ag->upgrade_msg), "%s",
+		       msg ? msg : "");
+}
+
+static void agent_fw_upgrade_start(struct zmesh_agent_ctx *ag, uint8_t keep_cfg,
+				   uint32_t size, const uint8_t sha[32],
+				   const char *url)
+{
+	char dst[160], got[32];
+	struct stat st;
+	uint8_t digest[32];
+	int rc;
+
+	if (ag->upgrade_stage == 3U) {
+		agent_fw_set_state(ag, 4U, 7U, "upgrade already in progress");
+		return;
+	}
+	if (size < 65536U || size > 100663296U ||
+	    strncmp(url, "http://", 7U) != 0) {
+		agent_fw_set_state(ag, 4U, 3U, "invalid upgrade parameters");
+		return;
+	}
+	(void)snprintf(dst, sizeof(dst), "%s/fw.bin", ag->work_dir);
+	(void)unlink(dst);
+	agent_fw_set_state(ag, 1U, 0U, "downloading firmware");
+	if (access("/usr/bin/wget", X_OK) == 0) {
+		char *av[8] = { "/usr/bin/wget", "-T", "30", "-q", "-O", dst,
+				(char *)url, NULL };
+		rc = agent_run_exec_wait(av);
+	} else if (access("/usr/bin/uclient-fetch", X_OK) == 0) {
+		char *av[7] = { "/usr/bin/uclient-fetch", "-q", "-O", dst,
+				(char *)url, NULL };
+		rc = agent_run_exec_wait(av);
+	} else {
+		char *av[7] = { "/usr/bin/curl", "-fsSL", "-o", dst,
+				(char *)url, NULL };
+		rc = agent_run_exec_wait(av);
+	}
+	if (rc != 0 || stat(dst, &st) != 0 || st.st_size < 0 ||
+	    (uint32_t)st.st_size != size) {
+		(void)unlink(dst);
+		agent_fw_set_state(ag, 4U, (rc != 0) ? 2U : 3U,
+				   (rc != 0) ? "download failed" : "size mismatch");
+		return;
+	}
+	agent_fw_set_state(ag, 2U, 0U, "verifying firmware");
+	if (!agent_sha256_file(dst, digest) || memcmp(digest, sha, 32U) != 0) {
+		(void)unlink(dst);
+		agent_fw_set_state(ag, 4U, 4U, "sha256 mismatch");
+		return;
+	}
+	{
+		char *tav[4] = { "/sbin/sysupgrade", "-T", dst, NULL };
+		rc = agent_run_exec_wait(tav);
+	}
+	if (rc != 0) {
+		(void)unlink(dst);
+		agent_fw_set_state(ag, 4U, 5U, "sysupgrade -T rejected image");
+		return;
+	}
+	agent_fw_set_state(ag, 3U, 0U, "flashing firmware");
+	{
+		pid_t pid = fork();
+		if (pid == 0) {
+			setsid();
+			sleep(2);
+			if (keep_cfg)
+				execl("/sbin/sysupgrade", "sysupgrade", dst, (char *)NULL);
+			else
+				execl("/sbin/sysupgrade", "sysupgrade", "-n", dst, (char *)NULL);
+			_exit(127);
+		}
+		if (pid < 0)
+			agent_fw_set_state(ag, 4U, 6U, "failed to spawn sysupgrade");
+	}
+	(void)got;
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+static int handle_node_cmd(struct zmesh_agent_ctx *ag, const uint8_t src_mac[6],
+			   const struct zmesh_cmdu_hdr *hdr,
+			   const struct zmesh_tlv_index *tlvs,
+			   uint8_t *reply_buf, size_t reply_cap, size_t *reply_len)
+{
+	const uint8_t *p;
+	size_t plen = 0U;
+	char log_buf[96];
+
+	if (!ag || !tlvs || !hdr)
+		return 0;
+	p = zmesh_ext_find_sub(tlvs, ZMESH_EXT_SUB_LED_CTRL, NULL, &plen);
+	if (p) {
+		uint8_t mode = 0U;
+		uint16_t secs = 0U;
+		zmesh_err_t rc;
+		if (!ag->controller_pinned ||
+		    memcmp(src_mac, ag->controller_mac, 6U) != 0)
+			return -1;
+		log_buf[0] = '\0';
+		if (zmesh_ext_parse_led_ctrl(p, plen, &mode, &secs))
+			rc = agent_led_ctrl(ag, mode, secs, log_buf, sizeof(log_buf));
+		else
+			rc = ZMESH_ERR_INVAL;
+		if (log_buf[0])
+			(void)snprintf(ag->last_log, sizeof(ag->last_log), "%s", log_buf);
+		if (reply_buf && reply_cap >= 32U &&
+		    zmesh_1905_build_ack(reply_buf, reply_cap, reply_len, hdr->mid) == ZMESH_OK)
+			ag->tx_frames++;
+		return (rc == ZMESH_ERR_INVAL) ? -1 : 1;
+	}
+	p = zmesh_ext_find_sub(tlvs, ZMESH_EXT_SUB_NODE_REBOOT, NULL, &plen);
+	if (p) {
+		uint8_t delay = 1U;
+		if (!ag->controller_pinned ||
+		    memcmp(src_mac, ag->controller_mac, 6U) != 0)
+			return -1;
+		(void)zmesh_ext_parse_node_reboot(p, plen, &delay);
+		(void)snprintf(ag->last_log, sizeof(ag->last_log),
+			       "node reboot in %us", (unsigned)(delay ? delay : 1U));
+		if (reply_buf && reply_cap >= 32U &&
+		    zmesh_1905_build_ack(reply_buf, reply_cap, reply_len, hdr->mid) == ZMESH_OK)
+			ag->tx_frames++;
+		agent_reboot_node(delay);
+		return 1;
+	}
+	p = zmesh_ext_find_sub(tlvs, ZMESH_EXT_SUB_FW_UPGRADE, NULL, &plen);
+	if (p) {
+		uint8_t keep = 1U, stage, err;
+		uint32_t size = 0U;
+		uint8_t sha[32];
+		char url[192] = "";
+		if (!ag->controller_pinned ||
+		    memcmp(src_mac, ag->controller_mac, 6U) != 0)
+			return -1;
+		if (zmesh_ext_parse_fw_upgrade(p, plen, &keep, &size, sha,
+					       url, sizeof(url)) != ZMESH_OK) {
+			agent_fw_set_state(ag, 4U, 3U, "invalid fw upgrade payload");
+		} else {
+			agent_fw_upgrade_start(ag, keep, size, sha, url);
+		}
+		stage = ag->upgrade_stage;
+		err = ag->upgrade_err;
+		(void)snprintf(ag->last_log, sizeof(ag->last_log),
+			       "fw upgrade stage=%u err=%u %s",
+			       (unsigned)stage, (unsigned)err, ag->upgrade_msg);
+		if (reply_buf && reply_cap >= 128U) {
+			struct zmesh_cmdu_writer w;
+			zmesh_cmdu_init(&w, reply_buf, reply_cap,
+					ZMESH_CMDU_VENDOR_SPECIFIC, hdr->mid,
+					ZMESH_1905_FLAG_LAST_FRAG);
+			(void)zmesh_ext_put_fw_status(&w, stage, err,
+						      ag->upgrade_msg, 0U);
+			if (zmesh_cmdu_finish(&w, reply_len) == ZMESH_OK)
+				ag->tx_frames++;
+		}
+		return 1;
+	}
+	return 0;
+}
+
 #if defined(__GNUC__) || defined(__clang__)
 __attribute__((noinline))
 #endif
@@ -801,6 +1297,15 @@ static zmesh_err_t handle_ext_vendor_cmd(struct zmesh_agent_ctx *ag,
 				       rs, p_rej[1] ? ", wps_gate_1905=1" : "");
 		}
 		return ZMESH_OK;
+	}
+
+	{
+		int hrc = handle_node_cmd(ag, src_mac, hdr, tlvs,
+					  reply_buf, reply_cap, reply_len);
+		if (hrc < 0)
+			return ZMESH_ERR_AUTH;
+		if (hrc > 0)
+			return ZMESH_OK;
 	}
 
 	if (ag->ext_psk_len > 0U) {
@@ -1502,8 +2007,10 @@ size_t zmesh_agent_dump_status_json(const struct zmesh_agent_ctx *ag,
 				    char *out, size_t out_sz)
 {
 	char al_s[18], ctrl_s[18], elog[192], emod[96], erej[64], eup[32];
+	char efw[96], ecfw[96], eumsg[128];
 	const struct zmesh_agent_backend_ops *ops = active_ops(ag);
 	uint8_t bh_tier = ZMESH_LINK_WIRED;
+	const char *ustage;
 	size_t pos = 0U, i;
 	int n;
 
@@ -1514,6 +2021,13 @@ size_t zmesh_agent_dump_status_json(const struct zmesh_agent_ctx *ag,
 	zmesh_json_escape(elog, sizeof(elog), ag->last_log);
 	zmesh_json_escape(emod, sizeof(emod), ag->model);
 	zmesh_json_escape(erej, sizeof(erej), ag->last_reject);
+	zmesh_json_escape(efw, sizeof(efw), ag->fw_ver);
+	zmesh_json_escape(ecfw, sizeof(ecfw), ag->controller_fw);
+	zmesh_json_escape(eumsg, sizeof(eumsg), ag->upgrade_msg);
+	ustage = (ag->upgrade_stage == 1U) ? "downloading" :
+		 (ag->upgrade_stage == 2U) ? "verifying" :
+		 (ag->upgrade_stage == 3U) ? "flashing" :
+		 (ag->upgrade_stage == 4U) ? "error" : "idle";
 	eup[0] = '\0';
 	if (ops && ops->detect_backhaul) {
 		char up[16] = "";
@@ -1528,6 +2042,9 @@ size_t zmesh_agent_dump_status_json(const struct zmesh_agent_ctx *ag,
 		     "\"controller_pinned\":%s,\"configured\":%s,"
 		     "\"pairing_required\":%s,\"last_reject\":\"%s\","
 		     "\"backhaul\":\"%s\",\"uplink_if\":\"%s\","
+		     "\"fw_ver\":\"%s\",\"controller_fw\":\"%s\","
+		     "\"upgrade_state\":\"%s\",\"upgrade_error\":\"%s\","
+		     "\"upgrade_message\":\"%s\","
 		     "\"proto_mode\":\"%s\",\"backend\":\"%s\",\"model\":\"%s\","
 		     "\"pending_2pc\":%s,\"pending_tx_id\":%u,"
 		     "\"rx_frames\":%llu,\"tx_frames\":%llu,\"wsc_completed\":%llu,"
@@ -1539,6 +2056,7 @@ size_t zmesh_agent_dump_status_json(const struct zmesh_agent_ctx *ag,
 		     ag->configured ? "true" : "false",
 		     ag->pairing_required ? "true" : "false", erej,
 		     (bh_tier == ZMESH_LINK_WIRED) ? "wired" : "wifi", eup,
+		     efw, ecfw, ustage, ag->upgrade_err ? eumsg : "", eumsg,
 		     (ag->proto_mode == ZMESH_PROTO_MODE_ZMESH_EXT) ? "zmesh_ext" : "easymesh_std",
 		     ag->active_backend, emod,
 		     ag->pending_2pc_armed ? "true" : "false",
