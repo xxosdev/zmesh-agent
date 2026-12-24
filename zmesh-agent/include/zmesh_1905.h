@@ -441,7 +441,7 @@ zmesh_err_t zmesh_udp_decap(const uint8_t *pkt, size_t pkt_len,
 /* M5: Deterministic Zero-Wire-Key FT-SAE KH Key & ZMesh-Ext SubType 0x0B (4B, FG-ZRM-19, 39) */
 struct zmesh_ext_ft_config_msg {
 	bool     enable;
-	uint16_t mdid;     /* e.g. 0x5A4D -> "5a4d" */
+	uint16_t mdid;     /* e.g. 0x5878 -> "5878" */
 	uint8_t  ft_flags; /* bit0 = ft_over_ds (0) */
 };
 

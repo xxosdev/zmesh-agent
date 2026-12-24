@@ -743,7 +743,7 @@ static size_t emit_sandbox_roam_opts(char *buf, size_t cap, size_t off,
 				     const struct zmesh_intent_ir *intent,
 				     const char *enc)
 {
-	uint16_t mdid = intent->mdid ? intent->mdid : 0x5A4DU;
+	uint16_t mdid = intent->mdid ? intent->mdid : 0x5878U;
 	bool can_ft = intent->roam_11r && strcmp(enc, "none") != 0 &&
 		      strlen(intent->passphrase) >= 8U;
 	bool is_sae = (strcmp(enc, "sae") == 0 || strcmp(enc, "sae-mixed") == 0);
@@ -1294,7 +1294,7 @@ static zmesh_err_t zwrt_apply_intent(const struct zmesh_intent_ir *intent,
 	enc = akm_to_uci_enc(intent);
 
 	{
-		uint16_t want_mdid = intent->mdid ? intent->mdid : 0x5A4DU;
+		uint16_t want_mdid = intent->mdid ? intent->mdid : 0x5878U;
 		char want_md_s[8], want_r0[64] = "";
 		bool want_ft = intent->roam_11r && strcmp(enc, "none") != 0 &&
 			       strlen(intent->passphrase) >= 8U;
@@ -1361,7 +1361,7 @@ static zmesh_err_t zwrt_apply_intent(const struct zmesh_intent_ir *intent,
 		if (!rewrite_sandbox_wireless(intent, n_rad, enc))
 			return ZMESH_ERR_IO;
 	} else if (!g_dry_run) {
-		uint16_t mdid = intent->mdid ? intent->mdid : 0x5A4DU;
+		uint16_t mdid = intent->mdid ? intent->mdid : 0x5878U;
 		bool can_ft = intent->roam_11r && strcmp(enc, "none") != 0 &&
 			      strlen(intent->passphrase) >= 8U;
 		bool is_sae = (strcmp(enc, "sae") == 0 || strcmp(enc, "sae-mixed") == 0);

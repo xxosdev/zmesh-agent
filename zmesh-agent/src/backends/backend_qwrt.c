@@ -1998,7 +1998,7 @@ static ZMESH_NOINLINE zmesh_err_t rewrite_hostapd_conf(const char *conf_abs,
 			      "wpa=2\nwpa_key_mgmt=OWE\nwpa_pairwise=CCMP\n"
 			      "rsn_pairwise=CCMP\nieee80211w=2\n");
 	} else {
-		uint16_t mdid = intent->mdid ? intent->mdid : 0x5A4DU;
+		uint16_t mdid = intent->mdid ? intent->mdid : 0x5878U;
 		bool use_ft = intent->roam_11r && strlen(intent->passphrase) >= 8U;
 		bool has_sae = ((akm & ZMESH_AKM_SAE) != 0U);
 
@@ -2415,7 +2415,7 @@ static ZMESH_NOINLINE void persist_qwrt_uci_vif(const struct zmesh_radio_ir *r,
 	exec_uci_op("delete", kv);
 	if (intent->roam_11r && (akm & (ZMESH_AKM_OPEN | ZMESH_AKM_OWE)) == 0U &&
 	    strlen(intent->passphrase) >= 8U) {
-		uint16_t mdid = intent->mdid ? intent->mdid : 0x5A4DU;
+		uint16_t mdid = intent->mdid ? intent->mdid : 0x5878U;
 		bool has_sae = ((akm & ZMESH_AKM_SAE) != 0U);
 		(void)snprintf(kv, sizeof(kv), "wireless.%s.ieee80211r=1", vif);
 		exec_uci_op("set", kv);

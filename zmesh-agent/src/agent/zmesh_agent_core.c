@@ -1471,7 +1471,7 @@ static zmesh_err_t handle_ext_vendor_cmd(struct zmesh_agent_ctx *ag,
 			intent.roam_11r = ftc.enable;
 			intent.mdid     = ftc.mdid;
 		} else if (intent.mdid == 0U) {
-			intent.mdid = 0x5A4DU;
+			intent.mdid = 0x5878U;
 		}
 
 		if (has_2pc && tpc.phase == ZMESH_2PC_PREPARE) {

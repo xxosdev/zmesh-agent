@@ -2477,7 +2477,7 @@ bool zmesh_derive_ft_kh_key(const char *passphrase, uint16_t mdid,
 	klen = strlen(passphrase);
 	slen = strlen(ssid);
 	if (mdid == 0U)
-		mdid = 0x5A4DU;
+		mdid = 0x5878U;
 	hlen = snprintf(hdr, sizeof(hdr), "ZMESH-FT-KH-v1:%04x:", (unsigned)mdid);
 	if (hlen <= 0 || (size_t)hlen >= sizeof(hdr))
 		return false;
@@ -2506,7 +2506,7 @@ zmesh_err_t zmesh_ext_put_ft_config(struct zmesh_cmdu_writer *w,
 
 	if (!w || !msg)
 		return ZMESH_ERR_INVAL;
-	mdid = msg->mdid ? msg->mdid : 0x5A4DU;
+	mdid = msg->mdid ? msg->mdid : 0x5878U;
 	body[0] = msg->enable ? 1U : 0U;
 	put_be16(body + 1U, mdid);
 	body[3] = msg->ft_flags;
@@ -2522,7 +2522,7 @@ zmesh_err_t zmesh_ext_parse_ft_config(const uint8_t *payload, size_t len,
 	out->enable   = (payload[0] != 0U);
 	out->mdid     = get_be16(payload + 1U);
 	if (out->mdid == 0U)
-		out->mdid = 0x5A4DU;
+		out->mdid = 0x5878U;
 	out->ft_flags = payload[3];
 	return ZMESH_OK;
 }
