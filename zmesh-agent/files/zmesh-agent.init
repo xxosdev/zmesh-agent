@@ -43,6 +43,13 @@ start_service() {
 	[ -n "$user_disabled" ] || user_disabled=$(uci -q get zte_mesh.global.user_disabled 2>/dev/null)
 	[ "$user_disabled" = "1" ] && return 0
 
+	# With the zmesh package installed but Mesh disabled (factory default until
+	# the user chooses controller or agent in LuCI), stay idle as well.
+	ctrl_en=$(uci -q get zmesh.global.enabled 2>/dev/null)
+	if [ -n "$ctrl_en" ] && [ "$ctrl_en" != "1" ]; then
+		return 0
+	fi
+
 	if [ -x /usr/sbin/zmeshd ]; then
 		ctrl_en=$(uci -q get zmesh.global.enabled 2>/dev/null || echo 0)
 		ctrl_role=$(uci -q get zmesh.global.role 2>/dev/null || echo controller)
