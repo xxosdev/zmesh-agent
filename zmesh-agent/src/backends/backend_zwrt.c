@@ -574,7 +574,7 @@ static size_t zwrt_parse_iw_station_dump(char *buf,
 {
 	char *line, *savep = NULL;
 	struct zmesh_sta_metric_ir cur;
-	bool have_cur = false, auth_ok = true, assoc_ok = true, have_avg = false;
+	bool have_cur = false, auth_ok = true, assoc_ok = true, have_inst = false;
 	size_t count = 0U;
 
 	memset(&cur, 0, sizeof(cur));
@@ -590,7 +590,7 @@ static size_t zwrt_parse_iw_station_dump(char *buf,
 			have_cur = false;
 			auth_ok = true;
 			assoc_ok = true;
-			have_avg = false;
+			have_inst = false;
 			memset(&cur, 0, sizeof(cur));
 			/* "Station aa:bb:cc:dd:ee:ff (on phy0-ap0)" */
 			(void)snprintf(mac_s, sizeof(mac_s), "%.17s", p + 8U);
@@ -608,15 +608,17 @@ static size_t zwrt_parse_iw_station_dump(char *buf,
 			auth_ok = (strstr(p + 11U, "yes") != NULL);
 		} else if (strncmp(p, "associated:", 11U) == 0) {
 			assoc_ok = (strstr(p + 11U, "yes") != NULL);
-		} else if (strncmp(p, "signal avg:", 11U) == 0) {
-			int sig = atoi(p + 11U);
+		} else if (strncmp(p, "signal:", 7U) == 0) {
+			/* Prefer instantaneous signal for timely roaming; "signal avg"
+			 * lags by seconds while walking. */
+			int sig = atoi(p + 7U);
 			if (sig < 0 && sig >= -120) {
 				cur.rssi_dbm = (int8_t)sig;
 				cur.rcpi = zwrt_dbm_to_rcpi(cur.rssi_dbm);
-				have_avg = true;
+				have_inst = true;
 			}
-		} else if (strncmp(p, "signal:", 7U) == 0 && !have_avg) {
-			int sig = atoi(p + 7U);
+		} else if (strncmp(p, "signal avg:", 11U) == 0 && !have_inst) {
+			int sig = atoi(p + 11U);
 			if (sig < 0 && sig >= -120) {
 				cur.rssi_dbm = (int8_t)sig;
 				cur.rcpi = zwrt_dbm_to_rcpi(cur.rssi_dbm);
