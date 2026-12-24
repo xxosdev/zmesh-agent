@@ -1028,8 +1028,17 @@ static zmesh_err_t agent_led_ctrl(const struct zmesh_agent_ctx *ag, uint8_t mode
 		}
 		return ZMESH_ERR_IO;
 	}
-	agent_led_snapshot_capture(snap);
-	agent_led_apply_all(mode == 1U);
+	if (mode == 1U) {
+		if (access(snap, F_OK) == 0) {
+			agent_led_restore_snapshot(snap);
+			(void)unlink(snap);
+		} else {
+			agent_led_apply_all(true);
+		}
+	} else {
+		agent_led_snapshot_capture(snap);
+		agent_led_apply_all(false);
+	}
 	if (log && log_sz)
 		(void)snprintf(log, log_sz, "led: %s", (mode == 1U) ? "on" : "off");
 	return ZMESH_OK;
