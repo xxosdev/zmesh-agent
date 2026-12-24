@@ -33,6 +33,7 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static volatile sig_atomic_t g_stop = 0;
@@ -477,6 +478,10 @@ static int run_daemon_loop(struct zmesh_agent_ctx *ag,
 
 		now_ms = zmesh_mono_ms();
 		zmesh_agent_tick(ag, now_ms);
+		/* Reap exited locate/upgrade/deadman helper children; without this
+		 * a finished LED locate child stays as a zombie under zmesh-agent. */
+		while (waitpid(-1, NULL, WNOHANG) > 0)
+			;
 
 		if (fc->enabled) {
 			zmesh_fttr_adopt_tick(fc, ag, now_ms, &need_reopen_l2);
