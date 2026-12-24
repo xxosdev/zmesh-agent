@@ -1501,7 +1501,9 @@ size_t zmesh_agent_list_backends_json(const struct zmesh_agent_ctx *ag,
 size_t zmesh_agent_dump_status_json(const struct zmesh_agent_ctx *ag,
 				    char *out, size_t out_sz)
 {
-	char al_s[18], ctrl_s[18], elog[192], emod[96], erej[64];
+	char al_s[18], ctrl_s[18], elog[192], emod[96], erej[64], eup[32];
+	const struct zmesh_agent_backend_ops *ops = active_ops(ag);
+	uint8_t bh_tier = ZMESH_LINK_WIRED;
 	size_t pos = 0U, i;
 	int n;
 
@@ -1512,11 +1514,20 @@ size_t zmesh_agent_dump_status_json(const struct zmesh_agent_ctx *ag,
 	zmesh_json_escape(elog, sizeof(elog), ag->last_log);
 	zmesh_json_escape(emod, sizeof(emod), ag->model);
 	zmesh_json_escape(erej, sizeof(erej), ag->last_reject);
+	eup[0] = '\0';
+	if (ops && ops->detect_backhaul) {
+		char up[16] = "";
+		bh_tier = (uint8_t)ops->detect_backhaul(
+			ag->controller_pinned ? ag->controller_mac : NULL,
+			up, sizeof(up));
+		zmesh_json_escape(eup, sizeof(eup), up);
+	}
 
 	n = snprintf(out, out_sz,
 		     "{\"al_mac\":\"%s\",\"controller_mac\":\"%s\","
 		     "\"controller_pinned\":%s,\"configured\":%s,"
 		     "\"pairing_required\":%s,\"last_reject\":\"%s\","
+		     "\"backhaul\":\"%s\",\"uplink_if\":\"%s\","
 		     "\"proto_mode\":\"%s\",\"backend\":\"%s\",\"model\":\"%s\","
 		     "\"pending_2pc\":%s,\"pending_tx_id\":%u,"
 		     "\"rx_frames\":%llu,\"tx_frames\":%llu,\"wsc_completed\":%llu,"
@@ -1527,6 +1538,7 @@ size_t zmesh_agent_dump_status_json(const struct zmesh_agent_ctx *ag,
 		     ag->controller_pinned ? "true" : "false",
 		     ag->configured ? "true" : "false",
 		     ag->pairing_required ? "true" : "false", erej,
+		     (bh_tier == ZMESH_LINK_WIRED) ? "wired" : "wifi", eup,
 		     (ag->proto_mode == ZMESH_PROTO_MODE_ZMESH_EXT) ? "zmesh_ext" : "easymesh_std",
 		     ag->active_backend, emod,
 		     ag->pending_2pc_armed ? "true" : "false",
