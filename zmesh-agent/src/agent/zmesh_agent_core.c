@@ -15,8 +15,17 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+static void agent_close_inherited_fds(void)
+{
+	int fd;
+
+	for (fd = 3; fd < 64; ++fd)
+		(void)close(fd);
+}
 
 static void read_first_line(const char *path, char *out, size_t out_sz)
 {
@@ -1099,6 +1108,7 @@ static void agent_led_locate_child(const char *snap, unsigned int secs)
 	unsigned int i;
 	bool on = true;
 
+	agent_close_inherited_fds();
 	setsid();
 	if (cycles < 4U)
 		cycles = 4U;
@@ -1125,12 +1135,13 @@ static zmesh_err_t agent_led_ctrl(const struct zmesh_agent_ctx *ag, uint8_t mode
 	}
 	(void)snprintf(snap, sizeof(snap), "%s/led-snap", ag->work_dir);
 	(void)snprintf(pidp, sizeof(pidp), "%s/led-locate.pid", ag->work_dir);
+	if (agent_read_str_file(pidp, pidbuf, sizeof(pidbuf))) {
+		pid_t old = (pid_t)strtol(pidbuf, NULL, 10);
+		if (old > 1)
+			(void)kill(old, SIGTERM);
+		(void)unlink(pidp);
+	}
 	if (mode == 2U) {
-		if (agent_read_str_file(pidp, pidbuf, sizeof(pidbuf))) {
-			pid_t old = (pid_t)strtol(pidbuf, NULL, 10);
-			if (old > 1)
-				(void)kill(old, SIGTERM);
-		}
 		agent_led_snapshot_capture(snap);
 		if (secs == 0U)
 			secs = 8U;
@@ -1182,6 +1193,7 @@ static int agent_run_exec_wait(char *const argv[])
 			if (fd > 2)
 				(void)close(fd);
 		}
+		agent_close_inherited_fds();
 		execvp(argv[0], argv);
 		_exit(127);
 	}
@@ -1200,6 +1212,7 @@ static void agent_reboot_node(uint8_t delay_sec)
 	pid = fork();
 	if (pid != 0)
 		return;
+	agent_close_inherited_fds();
 	setsid();
 	sleep(delay_sec ? delay_sec : 1U);
 	if (access("/sbin/reboot", X_OK) == 0)
@@ -1231,27 +1244,50 @@ static void agent_fw_set_state(struct zmesh_agent_ctx *ag, uint8_t stage,
 {
 	ag->upgrade_stage = stage;
 	ag->upgrade_err = err;
+	ag->upgrade_stage_ms = zmesh_mono_ms();
 	(void)snprintf(ag->upgrade_msg, sizeof(ag->upgrade_msg), "%s",
 		       msg ? msg : "");
 }
 
-static void agent_fw_upgrade_start(struct zmesh_agent_ctx *ag, uint8_t keep_cfg,
+static bool agent_url_safe_http(const char *url)
+{
+	size_t i;
+
+	if (!url || strncmp(url, "http://", 7U) != 0 || url[7] == '\0')
+		return false;
+	for (i = 0U; url[i] != '\0'; ++i) {
+		unsigned char c = (unsigned char)url[i];
+		if (c <= 0x20U || c >= 0x7FU)
+			return false;
+	}
+	return true;
+}
+
+static bool agent_fw_upgrade_start(struct zmesh_agent_ctx *ag, uint8_t keep_cfg,
 				   uint32_t size, const uint8_t sha[32],
 				   const char *url)
 {
-	char dst[160], got[32];
+	char dst[160];
 	struct stat st;
+	struct statvfs vfs;
 	uint8_t digest[32];
+	uint64_t now_ms = zmesh_mono_ms();
 	int rc;
 
-	if (ag->upgrade_stage == 3U) {
-		agent_fw_set_state(ag, 4U, 7U, "upgrade already in progress");
-		return;
-	}
-	if (size < 65536U || size > 100663296U ||
-	    strncmp(url, "http://", 7U) != 0) {
+	if (ag->upgrade_stage == 3U &&
+	    now_ms >= ag->upgrade_stage_ms &&
+	    now_ms - ag->upgrade_stage_ms < 180000ULL)
+		return false;
+	if (size < 65536U || size > 100663296U || !agent_url_safe_http(url)) {
 		agent_fw_set_state(ag, 4U, 3U, "invalid upgrade parameters");
-		return;
+		return true;
+	}
+	if (statvfs(ag->work_dir, &vfs) == 0) {
+		uint64_t avail = (uint64_t)vfs.f_bavail * (uint64_t)vfs.f_frsize;
+		if (avail < (uint64_t)size + 1048576ULL) {
+			agent_fw_set_state(ag, 4U, 2U, "insufficient tmpfs space");
+			return true;
+		}
 	}
 	(void)snprintf(dst, sizeof(dst), "%s/fw.bin", ag->work_dir);
 	(void)unlink(dst);
@@ -1261,12 +1297,12 @@ static void agent_fw_upgrade_start(struct zmesh_agent_ctx *ag, uint8_t keep_cfg,
 				(char *)url, NULL };
 		rc = agent_run_exec_wait(av);
 	} else if (access("/usr/bin/uclient-fetch", X_OK) == 0) {
-		char *av[7] = { "/usr/bin/uclient-fetch", "-q", "-O", dst,
+		char *av[9] = { "/usr/bin/uclient-fetch", "-T", "30", "-q", "-O", dst,
 				(char *)url, NULL };
 		rc = agent_run_exec_wait(av);
 	} else {
-		char *av[7] = { "/usr/bin/curl", "-fsSL", "-o", dst,
-				(char *)url, NULL };
+		char *av[11] = { "/usr/bin/curl", "-fsSL", "--connect-timeout", "15",
+				 "--max-time", "120", "-o", dst, (char *)url, NULL };
 		rc = agent_run_exec_wait(av);
 	}
 	if (rc != 0 || stat(dst, &st) != 0 || st.st_size < 0 ||
@@ -1274,13 +1310,13 @@ static void agent_fw_upgrade_start(struct zmesh_agent_ctx *ag, uint8_t keep_cfg,
 		(void)unlink(dst);
 		agent_fw_set_state(ag, 4U, (rc != 0) ? 2U : 3U,
 				   (rc != 0) ? "download failed" : "size mismatch");
-		return;
+		return true;
 	}
 	agent_fw_set_state(ag, 2U, 0U, "verifying firmware");
 	if (!agent_sha256_file(dst, digest) || memcmp(digest, sha, 32U) != 0) {
 		(void)unlink(dst);
 		agent_fw_set_state(ag, 4U, 4U, "sha256 mismatch");
-		return;
+		return true;
 	}
 	{
 		char *tav[4] = { "/sbin/sysupgrade", "-T", dst, NULL };
@@ -1289,12 +1325,13 @@ static void agent_fw_upgrade_start(struct zmesh_agent_ctx *ag, uint8_t keep_cfg,
 	if (rc != 0) {
 		(void)unlink(dst);
 		agent_fw_set_state(ag, 4U, 5U, "sysupgrade -T rejected image");
-		return;
+		return true;
 	}
 	agent_fw_set_state(ag, 3U, 0U, "flashing firmware");
 	{
 		pid_t pid = fork();
 		if (pid == 0) {
+			agent_close_inherited_fds();
 			setsid();
 			sleep(2);
 			if (keep_cfg)
@@ -1306,7 +1343,7 @@ static void agent_fw_upgrade_start(struct zmesh_agent_ctx *ag, uint8_t keep_cfg,
 		if (pid < 0)
 			agent_fw_set_state(ag, 4U, 6U, "failed to spawn sysupgrade");
 	}
-	(void)got;
+	return true;
 }
 
 #if defined(__GNUC__) || defined(__clang__)
@@ -1338,10 +1375,12 @@ static int handle_node_cmd(struct zmesh_agent_ctx *ag, const uint8_t src_mac[6],
 			rc = ZMESH_ERR_INVAL;
 		if (log_buf[0])
 			(void)snprintf(ag->last_log, sizeof(ag->last_log), "%s", log_buf);
+		if (rc == ZMESH_ERR_INVAL)
+			return -2;
 		if (reply_buf && reply_cap >= 32U &&
 		    zmesh_1905_build_ack(reply_buf, reply_cap, reply_len, hdr->mid) == ZMESH_OK)
 			ag->tx_frames++;
-		return (rc == ZMESH_ERR_INVAL) ? -1 : 1;
+		return 1;
 	}
 	p = zmesh_ext_find_sub(tlvs, ZMESH_EXT_SUB_NODE_REBOOT, NULL, &plen);
 	if (p) {
@@ -1364,27 +1403,35 @@ static int handle_node_cmd(struct zmesh_agent_ctx *ag, const uint8_t src_mac[6],
 		uint32_t size = 0U;
 		uint8_t sha[32];
 		char url[192] = "";
+		const char *reply_msg;
 		if (!ag->controller_pinned ||
 		    memcmp(src_mac, ag->controller_mac, 6U) != 0)
 			return -1;
 		if (zmesh_ext_parse_fw_upgrade(p, plen, &keep, &size, sha,
 					       url, sizeof(url)) != ZMESH_OK) {
 			agent_fw_set_state(ag, 4U, 3U, "invalid fw upgrade payload");
+			stage = ag->upgrade_stage;
+			err = ag->upgrade_err;
+			reply_msg = ag->upgrade_msg;
+		} else if (!agent_fw_upgrade_start(ag, keep, size, sha, url)) {
+			stage = 4U;
+			err = 7U;
+			reply_msg = "upgrade already in progress";
 		} else {
-			agent_fw_upgrade_start(ag, keep, size, sha, url);
+			stage = ag->upgrade_stage;
+			err = ag->upgrade_err;
+			reply_msg = ag->upgrade_msg;
 		}
-		stage = ag->upgrade_stage;
-		err = ag->upgrade_err;
 		(void)snprintf(ag->last_log, sizeof(ag->last_log),
 			       "fw upgrade stage=%u err=%u %s",
-			       (unsigned)stage, (unsigned)err, ag->upgrade_msg);
+			       (unsigned)stage, (unsigned)err, reply_msg);
 		if (reply_buf && reply_cap >= 128U) {
 			struct zmesh_cmdu_writer w;
 			zmesh_cmdu_init(&w, reply_buf, reply_cap,
 					ZMESH_CMDU_VENDOR_SPECIFIC, hdr->mid,
 					ZMESH_1905_FLAG_LAST_FRAG);
 			(void)zmesh_ext_put_fw_status(&w, stage, err,
-						      ag->upgrade_msg, 0U);
+						      reply_msg, 0U);
 			if (zmesh_cmdu_finish(&w, reply_len) == ZMESH_OK)
 				ag->tx_frames++;
 		}
@@ -1429,15 +1476,6 @@ static zmesh_err_t handle_ext_vendor_cmd(struct zmesh_agent_ctx *ag,
 		return ZMESH_OK;
 	}
 
-	{
-		int hrc = handle_node_cmd(ag, src_mac, hdr, tlvs,
-					  reply_buf, reply_cap, reply_len);
-		if (hrc < 0)
-			return ZMESH_ERR_AUTH;
-		if (hrc > 0)
-			return ZMESH_OK;
-	}
-
 	if (ag->ext_psk_len > 0U) {
 		uint32_t new_seq = 0U;
 		zmesh_err_t vrc = zmesh_ext_verify_cmdu(cmdu, cmdu_len, tlvs,
@@ -1450,6 +1488,17 @@ static zmesh_err_t handle_ext_vendor_cmd(struct zmesh_agent_ctx *ag,
 	} else if (ag->controller_pinned &&
 		   memcmp(src_mac, ag->controller_mac, 6U) != 0) {
 		return ZMESH_ERR_AUTH;
+	}
+
+	{
+		int hrc = handle_node_cmd(ag, src_mac, hdr, tlvs,
+					  reply_buf, reply_cap, reply_len);
+		if (hrc == -2)
+			return ZMESH_ERR_INVAL;
+		if (hrc < 0)
+			return ZMESH_ERR_AUTH;
+		if (hrc > 0)
+			return ZMESH_OK;
 	}
 
 	/* QWRT-037: Parse optional co-bundled EXT_2PC_CTRL before EXT_INTENT_DELTA */
@@ -2019,7 +2068,8 @@ zmesh_err_t zmesh_agent_handle_cmdu(struct zmesh_agent_ctx *ag,
 			const struct zmesh_sta_metric_ir *s = &ag->stas[i];
 			uint8_t slm[26];
 
-			if (qm && qm->len >= 6U && memcmp(qm->val, s->mac, 6U) != 0)
+			if (qm && qm->len >= 6U && !zmesh_mac_is_zero(qm->val) &&
+			    memcmp(qm->val, s->mac, 6U) != 0)
 				continue;
 			memset(slm, 0, sizeof(slm));
 			memcpy(slm, s->mac, 6U);

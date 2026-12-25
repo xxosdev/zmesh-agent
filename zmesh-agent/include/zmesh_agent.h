@@ -98,6 +98,7 @@ struct zmesh_agent_ctx {
 	char                                  controller_fw[48];
 	uint8_t                               upgrade_stage; /* 0 idle 1 downloading 2 verifying 3 flashing 4 error */
 	uint8_t                               upgrade_err;
+	uint64_t                              upgrade_stage_ms;
 	char                                  upgrade_msg[64];
 	bool                                  verbose;
 	char                                  lan_bridge[16];

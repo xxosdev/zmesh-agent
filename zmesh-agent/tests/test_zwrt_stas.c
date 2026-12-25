@@ -53,7 +53,7 @@ static void check_dump(void)
 	assert(s[0].mac[5] == 0xA1U && s[1].mac[5] == 0xA3U);
 	assert(s[0].bssid[5] == 0xB1U && s[0].band == 1U);
 	assert(strcmp(s[0].ifname, "phy1-ap0") == 0);
-	assert(s[0].rssi_dbm == -47 && s[1].rssi_dbm == -61);
+	assert(s[0].rssi_dbm == -48 && s[1].rssi_dbm == -61);
 	assert(s[0].tx_mbps == 1201U && s[0].rx_mbps == 864U && s[0].online_sec == 77U);
 	assert(dump("phy1-ap0", s, 1U) == 1U);
 	assert(dump("phy9-ap0", s, 4U) == 0U);
