@@ -1,0 +1,21 @@
+name: Standalone ASan/UBSan Tests
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+    paths:
+      - 'zmesh-agent/src/**'
+      - 'zmesh-agent/include/**'
+      - 'zmesh-agent/tests/**'
+      - 'zmesh-agent/Makefile.standalone'
+      - '.github/workflows/standalone-tests.yml'
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run standalone agent test suite
+        run: make -C zmesh-agent -f Makefile.standalone clean all CC=clang
