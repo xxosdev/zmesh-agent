@@ -711,6 +711,11 @@ uint32_t zmesh_agent_local_ext_caps(const struct zmesh_agent_ctx *ag)
 	}
 	if (agent_has_fw_upgrade())
 		caps |= ZMESH_EXT_CAP_FW_UPGRADE;
+	{
+		const struct zmesh_agent_backend_ops *ops = active_ops(ag);
+		if (ops && ops->req_beacon)
+			caps |= ZMESH_EXT_CAP_BEACON_REPORT;
+	}
 #ifndef ZMESH_NO_WSC
 	/* Each WSC TLV of an M2 is applied to the radios of its RF Bands */
 	caps |= ZMESH_EXT_CAP_WSC_M1M2 | ZMESH_EXT_CAP_WSC_PER_BAND;
