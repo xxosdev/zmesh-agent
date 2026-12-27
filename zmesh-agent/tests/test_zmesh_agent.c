@@ -912,6 +912,66 @@ static void test_apply_intent_resyncs_neighbors(void)
 }
 
 
+static void test_beacon_req_rep_roundtrip(void)
+{
+	uint8_t buf[256];
+	struct zmesh_cmdu_writer w;
+	struct zmesh_tlv_index *tlvs = calloc(1U, sizeof(*tlvs));
+	struct zmesh_beacon_req_ir req, req_out;
+	struct zmesh_beacon_rep_ir rep, rep_out;
+	const uint8_t *p;
+	size_t flen = 0U, plen = 0U;
+	uint8_t r_sta[6], r_bss[6], r_ch = 0U;
+	int8_t r_rssi = ZMESH_RSSI_INVALID;
+
+	assert(tlvs != NULL);
+	memset(&req, 0, sizeof(req));
+	req.sta_mac[0] = 0x02; req.sta_mac[5] = 0x03;
+	req.src_bssid[0] = 0x02; req.src_bssid[5] = 0x12;
+	req.op_class = 115U;
+	req.channel = 36U;
+	(void)snprintf(req.ssid, sizeof(req.ssid), "ZMesh-Test");
+	zmesh_cmdu_init(&w, buf, sizeof(buf), ZMESH_CMDU_VENDOR_SPECIFIC, 42U, ZMESH_1905_FLAG_LAST_FRAG);
+	assert(zmesh_ext_put_beacon_req(&w, &req, 0U) == ZMESH_OK);
+	assert(zmesh_cmdu_finish(&w, &flen) == ZMESH_OK);
+	assert(zmesh_tlv_scan(buf + ZMESH_1905_HDR_LEN, flen - ZMESH_1905_HDR_LEN, tlvs) == ZMESH_OK);
+	p = zmesh_ext_find_sub(tlvs, ZMESH_EXT_SUB_BEACON_REQ, NULL, &plen);
+	assert(p != NULL && zmesh_ext_parse_beacon_req(p, plen, &req_out) == ZMESH_OK);
+	assert(req_out.channel == 36U && strcmp(req_out.ssid, "ZMesh-Test") == 0);
+
+	memset(&rep, 0, sizeof(rep));
+	memcpy(rep.sta_mac, req.sta_mac, 6U);
+	rep.count = 1U;
+	rep.items[0].bssid[0] = 0x02; rep.items[0].bssid[5] = 0x02;
+	rep.items[0].rssi_dbm = -42;
+	rep.items[0].channel = 36U;
+	zmesh_cmdu_init(&w, buf, sizeof(buf), ZMESH_CMDU_VENDOR_SPECIFIC, 43U, ZMESH_1905_FLAG_LAST_FRAG);
+	assert(zmesh_ext_put_beacon_rep(&w, &rep, 0U) == ZMESH_OK);
+	assert(zmesh_cmdu_finish(&w, &flen) == ZMESH_OK);
+	assert(zmesh_tlv_scan(buf + ZMESH_1905_HDR_LEN, flen - ZMESH_1905_HDR_LEN, tlvs) == ZMESH_OK);
+	p = zmesh_ext_find_sub(tlvs, ZMESH_EXT_SUB_BEACON_REP, NULL, &plen);
+	assert(p != NULL && zmesh_ext_parse_beacon_rep(p, plen, &rep_out) == ZMESH_OK);
+	assert(rep_out.count == 1U && rep_out.items[0].rssi_dbm == -42 && rep_out.items[0].channel == 36U);
+
+	assert(zmesh_parse_11k_beacon_resp_line(
+		"BEACON-RESP-RX 02:11:22:33:44:03 1 00 73240000000000000000320000880002aabbccdd02",
+		r_sta, r_bss, &r_rssi, &r_ch));
+	assert(r_ch == 36U && r_rssi == -42);
+	assert(zmesh_parse_wifitool_bcnrpt_line(
+		" \t02 aa bb cc dd 02\t 36 \t 156 ", r_bss, &r_rssi, &r_ch));
+	assert(r_bss[0] == 0x02 && r_bss[5] == 0x02 && r_ch == 36U && r_rssi == -32);
+	assert(zmesh_parse_wifitool_bcnrpt_line(
+		" \t02 aa bb cc dd 12\t 161 \t 110\t00 00 00 00 00 00", r_bss, &r_rssi, &r_ch));
+	assert(r_bss[0] == 0x02 && r_bss[5] == 0x12 && r_ch == 161U && r_rssi == -55);
+	assert(!zmesh_parse_wifitool_bcnrpt_line("\t BSSID \t\t\tCHNUM\tRCPI ", r_bss, &r_rssi, &r_ch));
+	assert(!zmesh_parse_11k_beacon_resp_line("BEACON-RESP-RX 02:11:22:33:44:03 1 00 73240000000000000000320000880002aabbccdd0", r_sta, r_bss, &r_rssi, &r_ch));
+	assert(!zmesh_parse_wifitool_bcnrpt_line(" \t02 aa bb cc dd 02\t 36 \t 0 ", r_bss, &r_rssi, &r_ch));
+	assert(!zmesh_parse_wifitool_bcnrpt_line(" \t02 aa bb cc dd 02\t 36 \t 255 ", r_bss, &r_rssi, &r_ch));
+	assert(!zmesh_parse_wifitool_bcnrpt_line(" \t01 aa bb cc dd 02\t 36 \t 156 ", r_bss, &r_rssi, &r_ch));
+	free(tlvs);
+	printf("[PASS] 802.11k Beacon Req/Rep roundtrip\n");
+}
+
 int main(void)
 {
 	test_zero_backend_base();
@@ -924,6 +984,7 @@ int main(void)
 #endif
 	test_split_band_ft_reapply();
 	test_apply_intent_resyncs_neighbors();
+	test_beacon_req_rep_roundtrip();
 #ifndef ZMESH_NO_WSC
 	test_split_band_renew();
 #endif

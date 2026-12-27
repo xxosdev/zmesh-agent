@@ -2622,3 +2622,312 @@ zmesh_err_t zmesh_ext_parse_radio_cfg(const uint8_t *payload, size_t len,
 	return ZMESH_OK;
 }
 
+
+/*
+ * ZMesh-Ext SubType 0x12 (ZMESH_EXT_SUB_BEACON_REQ)
+ *   body: sta_mac(6) + src_bssid(6) + op_class(1) + channel(1) + ssid_len(1) + ssid
+ */
+zmesh_err_t zmesh_ext_put_beacon_req(struct zmesh_cmdu_writer *w,
+				     const struct zmesh_beacon_req_ir *req,
+				     uint8_t flags)
+{
+	uint8_t body[15 + 32];
+	size_t slen;
+
+	if (!w || !req || zmesh_mac_is_zero(req->sta_mac))
+		return ZMESH_ERR_INVAL;
+	slen = strnlen(req->ssid, 32U);
+	memcpy(body, req->sta_mac, 6U);
+	memcpy(body + 6U, req->src_bssid, 6U);
+	body[12] = req->op_class;
+	body[13] = req->channel;
+	body[14] = (uint8_t)slen;
+	if (slen > 0U)
+		memcpy(body + 15U, req->ssid, slen);
+	return put_ext_tlv(w, ZMESH_EXT_SUB_BEACON_REQ, flags, body,
+			   (uint16_t)(15U + slen));
+}
+
+zmesh_err_t zmesh_ext_parse_beacon_req(const uint8_t *payload, size_t len,
+				       struct zmesh_beacon_req_ir *out)
+{
+	size_t slen;
+
+	if (!payload || !out || len < 15U)
+		return ZMESH_ERR_PARSE;
+	slen = payload[14];
+	if (slen > 32U || 15U + slen > len)
+		return ZMESH_ERR_PARSE;
+	memset(out, 0, sizeof(*out));
+	memcpy(out->sta_mac, payload, 6U);
+	memcpy(out->src_bssid, payload + 6U, 6U);
+	out->op_class = payload[12];
+	out->channel  = payload[13];
+	if (slen > 0U)
+		memcpy(out->ssid, payload + 15U, slen);
+	out->ssid[slen] = '\0';
+	return ZMESH_OK;
+}
+
+/*
+ * ZMesh-Ext SubType 0x13 (ZMESH_EXT_SUB_BEACON_REP)
+ *   body: sta_mac(6) + count(1) + count * (bssid(6) + rcpi(1) + channel(1))
+ */
+zmesh_err_t zmesh_ext_put_beacon_rep(struct zmesh_cmdu_writer *w,
+				     const struct zmesh_beacon_rep_ir *rep,
+				     uint8_t flags)
+{
+	uint8_t body[7 + ZMESH_BEACON_REP_MAX_ITEMS * 8U];
+	uint8_t cnt, i;
+	size_t off = 7U;
+
+	if (!w || !rep || zmesh_mac_is_zero(rep->sta_mac))
+		return ZMESH_ERR_INVAL;
+	cnt = (rep->count > ZMESH_BEACON_REP_MAX_ITEMS) ? ZMESH_BEACON_REP_MAX_ITEMS : rep->count;
+	memcpy(body, rep->sta_mac, 6U);
+	body[6] = cnt;
+	for (i = 0U; i < cnt; ++i) {
+		int rcpi = ((int)rep->items[i].rssi_dbm + 110) * 2;
+		if (rcpi < 1)
+			rcpi = 1;
+		else if (rcpi > 219)
+			rcpi = 219;
+		memcpy(body + off, rep->items[i].bssid, 6U);
+		body[off + 6U] = (uint8_t)rcpi;
+		body[off + 7U] = rep->items[i].channel;
+		off += 8U;
+	}
+	return put_ext_tlv(w, ZMESH_EXT_SUB_BEACON_REP, flags, body, (uint16_t)off);
+}
+
+zmesh_err_t zmesh_ext_parse_beacon_rep(const uint8_t *payload, size_t len,
+				       struct zmesh_beacon_rep_ir *out)
+{
+	uint8_t cnt, i;
+	size_t off = 7U;
+
+	if (!payload || !out || len < 7U)
+		return ZMESH_ERR_PARSE;
+	cnt = payload[6];
+	if (cnt > ZMESH_BEACON_REP_MAX_ITEMS || 7U + (size_t)cnt * 8U > len)
+		return ZMESH_ERR_PARSE;
+	memset(out, 0, sizeof(*out));
+	memcpy(out->sta_mac, payload, 6U);
+	out->count = cnt;
+	for (i = 0U; i < cnt; ++i, off += 8U) {
+		uint8_t rcpi = payload[off + 6U];
+		memcpy(out->items[i].bssid, payload + off, 6U);
+		if (rcpi == 0U || rcpi >= 220U)
+			out->items[i].rssi_dbm = ZMESH_RSSI_INVALID;
+		else
+			out->items[i].rssi_dbm = (int8_t)((int)rcpi / 2 - 110);
+		out->items[i].channel = payload[off + 7U];
+	}
+	return ZMESH_OK;
+}
+
+static int hex_nib(char c)
+{
+	if (c >= '0' && c <= '9')
+		return c - '0';
+	if (c >= 'a' && c <= 'f')
+		return c - 'a' + 10;
+	if (c >= 'A' && c <= 'F')
+		return c - 'A' + 10;
+	return -1;
+}
+
+size_t zmesh_build_11k_beacon_req_hex(uint8_t op_class, uint8_t channel,
+				      const char *ssid,
+				      char *hex_out, size_t hex_cap)
+{
+	static const char k_hx[] = "0123456789abcdef";
+	uint8_t buf[13 + 34 + 3];
+	size_t len = 0U, slen = 0U, i;
+
+	if (!hex_out || hex_cap < 34U)
+		return 0U;
+	buf[len++] = op_class ? op_class : 115U;
+	buf[len++] = channel;
+	buf[len++] = 0x00U; /* rand interval LE */
+	buf[len++] = 0x00U;
+	buf[len++] = 0x32U; /* duration = 50 TU LE */
+	buf[len++] = 0x00U;
+	buf[len++] = 0x01U; /* active scan mode */
+	memset(buf + len, 0xff, 6U); /* wildcard BSSID */
+	len += 6U;
+
+	if (ssid && ssid[0]) {
+		slen = strnlen(ssid, 32U);
+		buf[len++] = 0x00U; /* SSID subelement ID */
+		buf[len++] = (uint8_t)slen;
+		memcpy(buf + len, ssid, slen);
+		len += slen;
+	}
+	/* Reporting Detail subelement: 0 = no fixed-len/elements */
+	buf[len++] = 0x02U;
+	buf[len++] = 0x01U;
+	buf[len++] = 0x00U;
+
+	if (len * 2U + 1U > hex_cap)
+		return 0U;
+	for (i = 0U; i < len; ++i) {
+		hex_out[i * 2U]      = k_hx[(buf[i] >> 4) & 0x0fU];
+		hex_out[i * 2U + 1U] = k_hx[buf[i] & 0x0fU];
+	}
+	hex_out[len * 2U] = '\0';
+	return len * 2U;
+}
+
+bool zmesh_parse_11k_beacon_resp_line(const char *line,
+				      uint8_t sta_mac_out[6],
+				      uint8_t bssid_out[6],
+				      int8_t *rssi_dbm_out,
+				      uint8_t *channel_out)
+{
+	const char *p = line, *tok_end;
+	char mac_s[18];
+	uint8_t raw[21];
+	unsigned mode;
+	size_t mlen, i;
+
+	if (!line || !sta_mac_out || !bssid_out || !rssi_dbm_out || !channel_out)
+		return false;
+	if (strncmp(p, "BEACON-RESP-RX ", 15U) == 0)
+		p += 15U;
+	while (*p == ' ' || *p == '\t')
+		p++;
+	tok_end = strchr(p, ' ');
+	if (!tok_end)
+		return false;
+	mlen = (size_t)(tok_end - p);
+	if (mlen != 17U)
+		return false;
+	memcpy(mac_s, p, 17U);
+	mac_s[17] = '\0';
+	if (!zmesh_parse_mac(mac_s, sta_mac_out))
+		return false;
+
+	/* skip dialog token */
+	p = tok_end;
+	while (*p == ' ' || *p == '\t')
+		p++;
+	while (*p != '\0' && *p != ' ' && *p != '\t')
+		p++;
+	while (*p == ' ' || *p == '\t')
+		p++;
+	if (*p == '\0')
+		return false;
+	mode = 0U;
+	{
+		const char *mp = p;
+		while (*mp != '\0' && *mp != ' ' && *mp != '\t') {
+			int d = hex_nib(*mp++);
+			if (d < 0)
+				return false;
+			mode = (mode << 4) | (unsigned)d;
+		}
+	}
+	if (mode != 0U)
+		return false;
+
+	/* advance to hex body */
+	while (*p != '\0' && *p != ' ' && *p != '\t')
+		p++;
+	while (*p == ' ' || *p == '\t')
+		p++;
+	for (i = 0U; i < sizeof(raw); ++i) {
+		int hi = hex_nib(p[i * 2U]);
+		int lo;
+		if (hi < 0)
+			return false;
+		lo = hex_nib(p[i * 2U + 1U]);
+		if (lo < 0)
+			return false;
+		raw[i] = (uint8_t)((hi << 4) | lo);
+	}
+	if (raw[13] == 0U || raw[13] >= 220U)
+		return false;
+	{
+		int dbm = (int)raw[13] / 2 - 110;
+		if (dbm <= -105 || dbm >= -10)
+			return false;
+		*rssi_dbm_out = (int8_t)dbm;
+	}
+	*channel_out = raw[1];
+	memcpy(bssid_out, raw + 15U, 6U);
+	if (zmesh_mac_is_zero(bssid_out))
+		return false;
+	return true;
+}
+
+bool zmesh_parse_wifitool_bcnrpt_line(const char *line,
+				      uint8_t bssid_out[6],
+				      int8_t *rssi_dbm_out,
+				      uint8_t *channel_out)
+{
+	const char *p = line;
+	uint8_t bssid[6];
+	unsigned ch = 0U, rcpi = 0U;
+	size_t i;
+	int dbm;
+
+	if (!p || !bssid_out)
+		return false;
+	while (*p == ' ' || *p == '\t')
+		p++;
+	for (i = 0U; i < 6U; ++i) {
+		unsigned val = 0U;
+		int digits = 0;
+		while (*p != '\0' && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') {
+			int d = hex_nib(*p++);
+			if (d < 0 || digits >= 2)
+				return false;
+			val = (val << 4) | (unsigned)d;
+			digits++;
+		}
+		if (digits == 0)
+			return false;
+		bssid[i] = (uint8_t)val;
+		while (*p == ' ' || *p == '\t')
+			p++;
+	}
+	if (zmesh_mac_is_zero(bssid) || (bssid[0] & 1U) != 0U)
+		return false;
+
+	if (*p < '0' || *p > '9')
+		return false;
+	while (*p >= '0' && *p <= '9') {
+		ch = ch * 10U + (unsigned)(*p - '0');
+		if (ch > 233U)
+			return false;
+		p++;
+	}
+	if (ch == 0U || (*p != ' ' && *p != '\t'))
+		return false;
+	while (*p == ' ' || *p == '\t')
+		p++;
+
+	if (*p < '0' || *p > '9')
+		return false;
+	while (*p >= '0' && *p <= '9') {
+		rcpi = rcpi * 10U + (unsigned)(*p - '0');
+		if (rcpi > 220U)
+			return false;
+		p++;
+	}
+	if (rcpi == 0U || (*p != '\0' && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n'))
+		return false;
+
+	dbm = (int)(rcpi / 2U) - 110;
+	if (dbm < -120)
+		dbm = -120;
+	if (dbm > -10)
+		dbm = -10;
+	memcpy(bssid_out, bssid, 6U);
+	if (rssi_dbm_out)
+		*rssi_dbm_out = (int8_t)dbm;
+	if (channel_out)
+		*channel_out = (uint8_t)ch;
+	return true;
+}

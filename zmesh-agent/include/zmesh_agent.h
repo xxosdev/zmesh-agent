@@ -79,6 +79,9 @@ struct zmesh_agent_backend_ops {
 				      size_t count, char *log_buf, size_t log_sz);
 	zmesh_err_t (*apply_radio_cfg)(const struct zmesh_ext_radio_cfg_msg *cfg,
 				       char *log_buf, size_t log_sz);
+	zmesh_err_t (*req_beacon)(const struct zmesh_beacon_req_ir *req,
+				  struct zmesh_beacon_rep_ir *rep_out,
+				  char *log_buf, size_t log_sz);
 };
 
 struct zmesh_agent_ctx {

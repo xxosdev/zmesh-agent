@@ -4371,6 +4371,272 @@ static ZMESH_NOINLINE zmesh_err_t qwrt_probe_ports(struct zmesh_port_ir *ports,
 }
 
 
+static ZMESH_NOINLINE zmesh_err_t
+qwrt_req_beacon_wifitool(const char *ifn,
+			 const struct zmesh_beacon_req_ir *req,
+			 struct zmesh_beacon_rep_ir *rep_out,
+			 char *log_buf, size_t log_sz)
+{
+	char smac[18], op_s[12], ch_s[12];
+	int ec = 0, pass;
+	zmesh_err_t rc;
+
+	zmesh_format_mac(req->sta_mac, smac);
+	(void)snprintf(op_s, sizeof(op_s), "%u", req->op_class ? (unsigned)req->op_class : 115U);
+	(void)snprintf(ch_s, sizeof(ch_s), "%u", (unsigned)req->channel);
+	{
+		const char *const argv_send[] = {
+			"wifitool", ifn, "sendbcnrpt", smac, op_s, ch_s,
+			"0", "80", "1", "1", "0", "1", "0", "0", NULL
+		};
+		rc = qwrt_exec_argv(argv_send, 1000U, NULL, 0U, &ec);
+	}
+	if (rc != ZMESH_OK || ec != 0)
+		return ZMESH_ERR_IO;
+
+	for (pass = 0; pass < 2; ++pass) {
+		const char *const argv_get[] = { "wifitool", ifn, "bcnrpt", NULL };
+		char *p;
+
+		(void)poll(NULL, 0, 280);
+		g_qwrt.stdout_scratch[0] = '\0';
+		rc = qwrt_exec_argv(argv_get, 1000U, g_qwrt.stdout_scratch,
+				    sizeof(g_qwrt.stdout_scratch), &ec);
+		if (rc != ZMESH_OK || ec != 0)
+			continue;
+		p = g_qwrt.stdout_scratch;
+		while (*p != '\0') {
+			char *eol = strchr(p, '\n');
+			uint8_t bssid[6], ch = 0U;
+			int8_t rssi = ZMESH_RSSI_INVALID;
+
+			if (eol)
+				*eol = '\0';
+			if (zmesh_parse_wifitool_bcnrpt_line(p, bssid, &rssi, &ch)) {
+				uint8_t k;
+				bool merged = false;
+				for (k = 0U; k < rep_out->count; ++k) {
+					if (memcmp(rep_out->items[k].bssid, bssid, 6U) == 0) {
+						if (rssi > rep_out->items[k].rssi_dbm) {
+							rep_out->items[k].rssi_dbm = rssi;
+							rep_out->items[k].channel = ch;
+						}
+						merged = true;
+						break;
+					}
+				}
+				if (!merged && rep_out->count < ZMESH_BEACON_REP_MAX_ITEMS) {
+					struct zmesh_beacon_rep_item *it =
+						&rep_out->items[rep_out->count++];
+					memcpy(it->bssid, bssid, 6U);
+					it->rssi_dbm = rssi;
+					it->channel = ch;
+				}
+			}
+			if (!eol)
+				break;
+			p = eol + 1;
+		}
+		if (rep_out->count > 0U)
+			break;
+	}
+
+	if (log_buf && log_sz > 0U)
+		(void)snprintf(log_buf, log_sz,
+			       "qwrt wifitool bcnrpt(%s ch%u) -> %u reps",
+			       ifn, (unsigned)req->channel, (unsigned)rep_out->count);
+	return ZMESH_OK;
+}
+
+static ZMESH_NOINLINE zmesh_err_t
+qwrt_req_beacon(const struct zmesh_beacon_req_ir *req,
+		struct zmesh_beacon_rep_ir *rep_out,
+		char *log_buf, size_t log_sz)
+{
+	char ifn[16] = "", ctrl_abs[256], cli_path[96], smac[18], hex[128];
+	char dst_sock[280];
+	struct sockaddr_un lu, ru;
+	int fd = -1, n, rem_ms;
+	size_t ri;
+	uint64_t deadline;
+
+	if (!req || !rep_out || zmesh_mac_is_zero(req->sta_mac))
+		return ZMESH_ERR_INVAL;
+	memset(rep_out, 0, sizeof(*rep_out));
+	memcpy(rep_out->sta_mac, req->sta_mac, 6U);
+
+	if (g_qwrt.dry_run)
+		return ZMESH_OK;
+
+	/* Probe radios and copy matched ifname before resolve_if_dialect_and_ctrl mutates query_radios */
+	{
+		size_t rcnt = 0U;
+		if (qwrt_probe_radios(g_qwrt.query_radios, ZMESH_MAX_RADIOS, &rcnt,
+				      NULL, 0U, NULL, 0U) == ZMESH_OK) {
+			for (ri = 0U; ri < rcnt; ++ri) {
+				if (!g_qwrt.query_radios[ri].ifname[0])
+					continue;
+				if (!zmesh_mac_is_zero(req->src_bssid) &&
+				    memcmp(g_qwrt.query_radios[ri].bssid, req->src_bssid, 6U) == 0) {
+					(void)snprintf(ifn, sizeof(ifn), "%.15s",
+						       g_qwrt.query_radios[ri].ifname);
+					break;
+				}
+			}
+			if (!ifn[0]) {
+				for (ri = 0U; ri < rcnt; ++ri) {
+					if (g_qwrt.query_radios[ri].ifname[0] &&
+					    g_qwrt.query_radios[ri].band >= 1U) {
+						(void)snprintf(ifn, sizeof(ifn), "%.15s",
+							       g_qwrt.query_radios[ri].ifname);
+						break;
+					}
+				}
+			}
+		}
+	}
+	if (!ifn[0]) {
+		for (ri = 0U; ri < ZMESH_MAX_RADIOS; ++ri) {
+			if (g_qwrt.query_radios[ri].ifname[0]) {
+				(void)snprintf(ifn, sizeof(ifn), "%.15s",
+					       g_qwrt.query_radios[ri].ifname);
+				break;
+			}
+		}
+	}
+	if (!ifn[0])
+		return ZMESH_ERR_NOENT;
+
+	{
+		zmesh_dialect_t dialect = resolve_if_dialect_and_ctrl(ifn, ctrl_abs);
+		if (!is_mtk_dialect(dialect) && qwrt_exec_exists("/usr/sbin/wifitool") &&
+		    qwrt_req_beacon_wifitool(ifn, req, rep_out, log_buf, log_sz) == ZMESH_OK)
+			return ZMESH_OK;
+	}
+	if (!ctrl_abs[0])
+		return ZMESH_ERR_NOENT;
+	n = snprintf(dst_sock, sizeof(dst_sock), "%s/%s", ctrl_abs, ifn);
+	if (n <= 0 || (size_t)n >= sizeof(dst_sock))
+		return ZMESH_ERR_NOSPC;
+	if (zmesh_build_11k_beacon_req_hex(req->op_class, req->channel, req->ssid,
+					   hex, sizeof(hex)) == 0U)
+		return ZMESH_ERR_INVAL;
+
+	fd = socket(AF_UNIX, SOCK_DGRAM, 0);
+	if (fd < 0)
+		return ZMESH_ERR_IO;
+	memset(&lu, 0, sizeof(lu));
+	lu.sun_family = AF_UNIX;
+	(void)snprintf(cli_path, sizeof(cli_path), "/tmp/zmh-bcn.%d.%u",
+		       (int)getpid(), (unsigned)(++g_qwrt.unix_seq));
+	(void)unlink(cli_path);
+	(void)snprintf(lu.sun_path, sizeof(lu.sun_path), "%s", cli_path);
+	if (bind(fd, (const struct sockaddr *)&lu, sizeof(lu)) < 0) {
+		close(fd);
+		return ZMESH_ERR_IO;
+	}
+	memset(&ru, 0, sizeof(ru));
+	ru.sun_family = AF_UNIX;
+	(void)snprintf(ru.sun_path, sizeof(ru.sun_path), "%.*s",
+		       (int)(sizeof(ru.sun_path) - 1U), dst_sock);
+	if (connect(fd, (const struct sockaddr *)&ru, sizeof(ru)) < 0) {
+		close(fd);
+		(void)unlink(cli_path);
+		return ZMESH_ERR_IO;
+	}
+
+	if (send(fd, "ATTACH", 6U, 0) != 6) {
+		close(fd);
+		(void)unlink(cli_path);
+		return ZMESH_ERR_IO;
+	}
+	{
+		struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
+		ssize_t rn;
+		if (poll(&pfd, 1, 150) <= 0 ||
+		    (rn = recv(fd, g_qwrt.stdout_scratch,
+			       sizeof(g_qwrt.stdout_scratch) - 1U, 0)) <= 0) {
+			close(fd);
+			(void)unlink(cli_path);
+			return ZMESH_ERR_IO;
+		}
+		g_qwrt.stdout_scratch[rn] = '\0';
+		if (strncmp(g_qwrt.stdout_scratch, "OK", 2U) != 0) {
+			close(fd);
+			(void)unlink(cli_path);
+			return ZMESH_ERR_IO;
+		}
+	}
+
+	zmesh_format_mac(req->sta_mac, smac);
+	n = snprintf(g_qwrt.stdout_scratch, sizeof(g_qwrt.stdout_scratch),
+		     "REQ_BEACON %s %s", smac, hex);
+	if (n <= 0 || (size_t)n >= sizeof(g_qwrt.stdout_scratch) ||
+	    send(fd, g_qwrt.stdout_scratch, (size_t)n, 0) != n) {
+		(void)send(fd, "DETACH", 6U, 0);
+		close(fd);
+		(void)unlink(cli_path);
+		return ZMESH_ERR_IO;
+	}
+
+	deadline = zmesh_mono_ms() + 350ULL;
+	while (zmesh_mono_ms() < deadline) {
+		struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
+		uint64_t now = zmesh_mono_ms();
+		ssize_t rn;
+		const char *msg;
+		uint8_t rsta[6], rbss[6], rch = 0U;
+		int8_t rrssi = ZMESH_RSSI_INVALID;
+
+		rem_ms = (deadline > now) ? (int)(deadline - now) : 0;
+		if (rem_ms <= 0)
+			break;
+		if (poll(&pfd, 1, rem_ms) <= 0)
+			break;
+		rn = recv(fd, g_qwrt.stdout_scratch,
+			  sizeof(g_qwrt.stdout_scratch) - 1U, 0);
+		if (rn <= 0)
+			break;
+		g_qwrt.stdout_scratch[rn] = '\0';
+		msg = g_qwrt.stdout_scratch;
+		if (msg[0] == '<') {
+			const char *gt = strchr(msg, '>');
+			if (gt)
+				msg = gt + 1;
+		}
+		if (strncmp(msg, "FAIL", 4U) == 0 || strncmp(msg, "UNKNOWN", 7U) == 0)
+			break;
+		if (strncmp(msg, "BEACON-RESP-RX ", 15U) == 0 &&
+		    zmesh_parse_11k_beacon_resp_line(msg, rsta, rbss, &rrssi, &rch) &&
+		    memcmp(rsta, req->sta_mac, 6U) == 0) {
+			uint8_t k;
+			bool found = false;
+			for (k = 0U; k < rep_out->count; ++k) {
+				if (memcmp(rep_out->items[k].bssid, rbss, 6U) == 0) {
+					if (rrssi > rep_out->items[k].rssi_dbm)
+						rep_out->items[k].rssi_dbm = rrssi;
+					found = true;
+					break;
+				}
+			}
+			if (!found && rep_out->count < ZMESH_BEACON_REP_MAX_ITEMS) {
+				memcpy(rep_out->items[rep_out->count].bssid, rbss, 6U);
+				rep_out->items[rep_out->count].rssi_dbm = rrssi;
+				rep_out->items[rep_out->count].channel = rch;
+				rep_out->count++;
+			}
+		}
+	}
+
+	(void)send(fd, "DETACH", 6U, 0);
+	close(fd);
+	(void)unlink(cli_path);
+	if (log_buf && log_sz > 0U)
+		(void)snprintf(log_buf, log_sz, "qwrt req_beacon(%s ch%u) -> %u reps",
+			       ifn, (unsigned)req->channel, (unsigned)rep_out->count);
+	return ZMESH_OK;
+}
+
 static const struct zmesh_agent_backend_ops g_qwrt_ops = {
 	.id              = "qwrt",
 	.name            = "QWRT Unified Multi-SoC Wi-Fi Layer (QCOM QSDK12 + MTK mtwifi/DBDC + AN7581)",
@@ -4386,7 +4652,8 @@ static const struct zmesh_agent_backend_ops g_qwrt_ops = {
 	.assoc_ctrl      = qwrt_assoc_ctrl,
 	.detect_backhaul = zmesh_qwrt_detect_backhaul,
 	.sync_neighbors  = qwrt_sync_neighbors,
-	.probe_ports     = qwrt_probe_ports
+	.probe_ports     = qwrt_probe_ports,
+	.req_beacon      = qwrt_req_beacon
 };
 
 const struct zmesh_agent_backend_ops *zmesh_agent_backend_qwrt_ops(void)

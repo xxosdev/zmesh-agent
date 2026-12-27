@@ -116,7 +116,9 @@ typedef enum {
 	ZMESH_EXT_SUB_LED_CTRL      = 0x0E,
 	ZMESH_EXT_SUB_NODE_REBOOT   = 0x0F,
 	ZMESH_EXT_SUB_FW_UPGRADE    = 0x10,
-	ZMESH_EXT_SUB_FW_STATUS     = 0x11
+	ZMESH_EXT_SUB_FW_STATUS     = 0x11,
+	ZMESH_EXT_SUB_BEACON_REQ    = 0x12,
+	ZMESH_EXT_SUB_BEACON_REP    = 0x13
 } zmesh_ext_subtype_t;
 
 #define ZMESH_EXT_CAP_EASYMESH_R2       (1U << 0)
@@ -476,6 +478,56 @@ zmesh_err_t zmesh_ext_put_radio_cfg(struct zmesh_cmdu_writer *w,
 				    uint8_t flags);
 zmesh_err_t zmesh_ext_parse_radio_cfg(const uint8_t *payload, size_t len,
 				      struct zmesh_ext_radio_cfg_msg *out);
+
+
+/* 802.11k Beacon Report request/response over ZMesh-Ext v1 (SubType 0x12 / 0x13) */
+#ifndef ZMESH_RSSI_INVALID
+#define ZMESH_RSSI_INVALID (-127)
+#endif
+#define ZMESH_BEACON_REP_MAX_ITEMS 8U
+
+struct zmesh_beacon_req_ir {
+	uint8_t sta_mac[6];
+	uint8_t src_bssid[6];
+	uint8_t op_class;
+	uint8_t channel;
+	char    ssid[33];
+};
+
+struct zmesh_beacon_rep_item {
+	uint8_t bssid[6];
+	int8_t  rssi_dbm;
+	uint8_t channel;
+};
+
+struct zmesh_beacon_rep_ir {
+	uint8_t                      sta_mac[6];
+	uint8_t                      count;
+	struct zmesh_beacon_rep_item items[ZMESH_BEACON_REP_MAX_ITEMS];
+};
+
+zmesh_err_t zmesh_ext_put_beacon_req(struct zmesh_cmdu_writer *w,
+				     const struct zmesh_beacon_req_ir *req,
+				     uint8_t flags);
+zmesh_err_t zmesh_ext_parse_beacon_req(const uint8_t *payload, size_t len,
+				       struct zmesh_beacon_req_ir *out);
+zmesh_err_t zmesh_ext_put_beacon_rep(struct zmesh_cmdu_writer *w,
+				     const struct zmesh_beacon_rep_ir *rep,
+				     uint8_t flags);
+zmesh_err_t zmesh_ext_parse_beacon_rep(const uint8_t *payload, size_t len,
+				       struct zmesh_beacon_rep_ir *out);
+size_t      zmesh_build_11k_beacon_req_hex(uint8_t op_class, uint8_t channel,
+					   const char *ssid,
+					   char *hex_out, size_t hex_cap);
+bool        zmesh_parse_11k_beacon_resp_line(const char *line,
+					     uint8_t sta_mac_out[6],
+					     uint8_t bssid_out[6],
+					     int8_t *rssi_dbm_out,
+					     uint8_t *channel_out);
+bool        zmesh_parse_wifitool_bcnrpt_line(const char *line,
+					     uint8_t bssid_out[6],
+					     int8_t *rssi_dbm_out,
+					     uint8_t *channel_out);
 
 #ifdef __cplusplus
 }

@@ -1627,6 +1627,35 @@ static zmesh_err_t handle_ext_vendor_cmd(struct zmesh_agent_ctx *ag,
 	}
 
 	{
+		const uint8_t *p_bq;
+		size_t bq_len = 0U;
+		struct zmesh_beacon_req_ir breq;
+
+		p_bq = zmesh_ext_find_sub(tlvs, ZMESH_EXT_SUB_BEACON_REQ, NULL, &bq_len);
+		if (p_bq && zmesh_ext_parse_beacon_req(p_bq, bq_len, &breq) == ZMESH_OK) {
+			const struct zmesh_agent_backend_ops *ops = active_ops(ag);
+			struct zmesh_beacon_rep_ir brep;
+			memset(&brep, 0, sizeof(brep));
+			if (ops && ops->req_beacon) {
+				log_buf[0] = '\0';
+				(void)ops->req_beacon(&breq, &brep, log_buf, sizeof(log_buf));
+				if (log_buf[0])
+					(void)snprintf(ag->last_log, sizeof(ag->last_log), "%s", log_buf);
+			}
+			if (brep.count > 0U && reply_buf && reply_cap >= 128U && reply_len) {
+				struct zmesh_cmdu_writer rw;
+				zmesh_cmdu_init(&rw, reply_buf, reply_cap,
+						ZMESH_CMDU_VENDOR_SPECIFIC,
+						hdr->mid, ZMESH_1905_FLAG_LAST_FRAG);
+				if (zmesh_ext_put_beacon_rep(&rw, &brep, 0U) == ZMESH_OK &&
+				    zmesh_cmdu_finish(&rw, reply_len) == ZMESH_OK)
+					ag->tx_frames++;
+			}
+			return ZMESH_OK;
+		}
+	}
+
+	{
 		const uint8_t *p_fl;
 		size_t fl_len = 0U;
 		struct zmesh_ext_roam_flush_msg fl;
