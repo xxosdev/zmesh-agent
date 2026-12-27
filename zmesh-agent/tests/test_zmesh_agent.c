@@ -849,6 +849,69 @@ static void test_split_band_ft_reapply(void)
 	printf("[PASS] Split-band per-band intent tracking across 0x0B FT toggle\n");
 }
 
+static size_t g_resync_nr_calls;
+static size_t g_resync_nr_last_cnt;
+
+static zmesh_err_t mock_resync_apply(const struct zmesh_intent_ir *intent,
+				     char *log_buf, size_t log_sz)
+{
+	(void)intent;
+	if (log_buf && log_sz > 0U)
+		(void)snprintf(log_buf, log_sz, "applied");
+	return ZMESH_OK;
+}
+
+static zmesh_err_t mock_resync_neighbors(const struct zmesh_nr_entry_ir *entries,
+					 size_t count, char *log_buf, size_t log_sz)
+{
+	(void)entries;
+	(void)log_buf;
+	(void)log_sz;
+	g_resync_nr_calls++;
+	g_resync_nr_last_cnt = count;
+	return ZMESH_OK;
+}
+
+static const struct zmesh_agent_backend_ops g_resync_ops = {
+	.id = "mock_nr_resync",
+	.name = "Mock NR Resync",
+	.apply_intent = mock_resync_apply,
+	.sync_neighbors = mock_resync_neighbors
+};
+
+static void test_apply_intent_resyncs_neighbors(void)
+{
+	static const uint8_t al[6] = { 0x02, 0x00, 0x00, 0x00, 0x09, 0x01 };
+	struct zmesh_agent_ctx *ag = calloc(1U, sizeof(*ag));
+	struct zmesh_intent_ir intent;
+	char log_buf[64];
+
+	assert(ag);
+	g_resync_nr_calls = 0U;
+	g_resync_nr_last_cnt = 0U;
+	(void)al;
+	zmesh_agent_init(ag, "br-lan", "/tmp/zmesh-agent");
+	assert(zmesh_agent_register_backend(ag, &g_resync_ops) == ZMESH_OK);
+	assert(zmesh_agent_select_backend(ag, "mock_nr_resync") == ZMESH_OK);
+
+	ag->rx_nr_entries[0].bssid[0] = 0x02;
+	ag->rx_nr_entries[0].bssid[5] = 0x02;
+	(void)snprintf(ag->rx_nr_entries[0].ssid, sizeof(ag->rx_nr_entries[0].ssid), "ZMesh-Test");
+	(void)snprintf(ag->rx_nr_entries[0].nr_hex26, sizeof(ag->rx_nr_entries[0].nr_hex26),
+		       "02aabbccdd020608260073240e");
+	ag->rx_nr_count = 1U;
+
+	memset(&intent, 0, sizeof(intent));
+	intent.band_mask = 0x03U;
+	(void)snprintf(intent.ssid, sizeof(intent.ssid), "ZMesh-Test");
+	assert(zmesh_agent_apply_intent(ag, &intent, log_buf, sizeof(log_buf)) == ZMESH_OK);
+	assert(g_resync_nr_calls == 1U && g_resync_nr_last_cnt == 1U);
+	assert(strcmp(ag->last_log, "applied") == 0);
+	free(ag);
+	printf("[PASS] Neighbor list re-applied after apply_intent\n");
+}
+
+
 int main(void)
 {
 	test_zero_backend_base();
@@ -860,6 +923,7 @@ int main(void)
 	test_renew_one_wsc();
 #endif
 	test_split_band_ft_reapply();
+	test_apply_intent_resyncs_neighbors();
 #ifndef ZMESH_NO_WSC
 	test_split_band_renew();
 #endif

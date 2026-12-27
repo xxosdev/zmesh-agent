@@ -133,6 +133,8 @@ typedef enum {
 #define ZMESH_EXT_CAP_LOCATE            (1U << 10)
 #define ZMESH_EXT_CAP_REBOOT            (1U << 11)
 #define ZMESH_EXT_CAP_FW_UPGRADE        (1U << 12)
+#define ZMESH_EXT_CAP_LED_STATE_VALID   (1U << 13)
+#define ZMESH_EXT_CAP_LED_STATE_ON      (1U << 14)
 
 typedef enum {
 	ZMESH_2PC_PREPARE  = 1,

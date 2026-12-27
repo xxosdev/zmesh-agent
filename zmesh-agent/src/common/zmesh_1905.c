@@ -595,6 +595,34 @@ void zmesh_read_os_version(char *out, size_t out_sz)
 	if (!out || out_sz == 0U)
 		return;
 	out[0] = '\0';
+	fp = fopen("/usr/share/xiaoqiang/xiaoqiang_version", "r");
+	if (fp) {
+		while (fgets(line, sizeof(line), fp)) {
+			char *p = line + strspn(line, " \t");
+			char *q;
+			size_t n;
+			if (strncmp(p, "option ROM", 10U) != 0)
+				continue;
+			p += 10U;
+			if (*p != ' ' && *p != '\t')
+				continue;
+			p += strspn(p, " \t");
+			p[strcspn(p, "\r\n")] = '\0';
+			if (p[0] == '\'' || p[0] == '"') {
+				q = p + 1;
+				n = strlen(q);
+				if (n > 0U && (q[n - 1U] == '\'' || q[n - 1U] == '"'))
+					q[n - 1U] = '\0';
+				p = q;
+			}
+			if (p[0]) {
+				(void)snprintf(out, out_sz, "MiWiFi %s", p);
+				fclose(fp);
+				return;
+			}
+		}
+		fclose(fp);
+	}
 	fp = fopen("/etc/openwrt_release", "r");
 	if (fp) {
 		while (fgets(line, sizeof(line), fp)) {
@@ -2593,3 +2621,4 @@ zmesh_err_t zmesh_ext_parse_radio_cfg(const uint8_t *payload, size_t len,
 		out->disabled = payload[off];
 	return ZMESH_OK;
 }
+

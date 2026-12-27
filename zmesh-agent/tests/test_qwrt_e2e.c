@@ -152,7 +152,11 @@ static void setup_e2e_twin(void)
 		  "interface=ath2\nctrl_interface=/var/run/hostapd-wifi2\nchannel=36\nhe_oper_chwidth=1\nssid=Init2\nwpa=0\n", 0600);
 
 	write_rel("/usr/sbin/hostapd_cli",
-		  "#!/bin/sh\necho \"hostapd_cli $*\" >> \"$ZMESH_QWRT_ROOT/tmp/cmd.log\"\necho OK\n", 0755);
+		  "#!/bin/sh\necho \"hostapd_cli $*\" >> \"$ZMESH_QWRT_ROOT/tmp/cmd.log\"\n"
+		  "if [ \"$5 $6\" = 'raw STATUS' ]; then\n"
+		  "  ssid=$(sed -n 's/^ssid=//p' \"$ZMESH_QWRT_ROOT/var/run/hostapd-$4.conf\")\n"
+		  "  printf 'state=ENABLED\\nbssid[0]=06:03:7f:33:44:55\\nssid[0]=%s\\n' \"$ssid\"\n"
+		  "else echo OK; fi\n", 0755);
 	write_rel("/usr/sbin/cfg80211tool",
 		  "#!/bin/sh\necho \"$(basename \"$0\") $*\" >> \"$ZMESH_QWRT_ROOT/tmp/cmd.log\"\n", 0755);
 	(void)snprintf(link_dst, sizeof(link_dst), "%s/usr/sbin/cfg80211tool_mesh", g_root);

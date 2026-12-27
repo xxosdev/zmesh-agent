@@ -351,6 +351,9 @@ zmesh_err_t zmesh_agent_apply_intent(struct zmesh_agent_ctx *ag,
 		ag->config_due = false;
 		sync_global_uci(ag, intent);
 		(void)zmesh_agent_refresh_telemetry(ag);
+		if (ag->rx_nr_count > 0U)
+			(void)zmesh_agent_sync_neighbors(ag, ag->rx_nr_entries,
+							 ag->rx_nr_count, NULL, 0U);
 	}
 	return rc;
 }
@@ -636,27 +639,44 @@ static bool agent_led_name_exempt(const char *nm)
 	return false;
 }
 
-static bool agent_has_panel_leds(void)
+static bool agent_panel_leds_state(bool *has_leds_out)
 {
 	DIR *d = opendir("/sys/class/leds");
 	struct dirent *de;
-	bool found = false;
+	bool found = false, any_on = false;
 
+	if (has_leds_out)
+		*has_leds_out = false;
 	if (!d)
 		return false;
 	while ((de = readdir(d)) != NULL) {
-		char path[160];
+		char path[160], buf[24];
+		FILE *fp;
 		if (de->d_name[0] == '.' || agent_led_name_exempt(de->d_name))
 			continue;
 		(void)snprintf(path, sizeof(path), "/sys/class/leds/%.60s/brightness",
 			       de->d_name);
-		if (access(path, F_OK) == 0) {
-			found = true;
+		fp = fopen(path, "r");
+		if (!fp)
+			continue;
+		found = true;
+		if (fgets(buf, sizeof(buf), fp) && atoi(buf) > 0)
+			any_on = true;
+		(void)fclose(fp);
+		if (any_on)
 			break;
-		}
 	}
 	closedir(d);
-	return found;
+	if (has_leds_out)
+		*has_leds_out = found;
+	return any_on;
+}
+
+static bool agent_has_panel_leds(void)
+{
+	bool has_leds = false;
+	(void)agent_panel_leds_state(&has_leds);
+	return has_leds;
 }
 
 static bool agent_has_fw_upgrade(void)
@@ -679,8 +699,16 @@ uint32_t zmesh_agent_local_ext_caps(const struct zmesh_agent_ctx *ag)
 			ZMESH_EXT_CAP_REBOOT;
 
 	(void)ag;
-	if (agent_has_panel_leds())
-		caps |= ZMESH_EXT_CAP_LED | ZMESH_EXT_CAP_LOCATE;
+	{
+		bool has_leds = false;
+		bool leds_on = agent_panel_leds_state(&has_leds);
+		if (has_leds) {
+			caps |= ZMESH_EXT_CAP_LED | ZMESH_EXT_CAP_LOCATE |
+				ZMESH_EXT_CAP_LED_STATE_VALID;
+			if (leds_on)
+				caps |= ZMESH_EXT_CAP_LED_STATE_ON;
+		}
+	}
 	if (agent_has_fw_upgrade())
 		caps |= ZMESH_EXT_CAP_FW_UPGRADE;
 #ifndef ZMESH_NO_WSC
