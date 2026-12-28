@@ -1187,8 +1187,97 @@ static void test_sta_phy_and_fronthaul_sync_ext(void)
 	printf("[PASS] ZMESH_EXT_SUB_STA_PHY & ZMESH_EXT_SUB_FRONTHAUL_SYNC roundtrip\n");
 }
 
+#ifndef ZMESH_NO_WSC
+static void test_radio_m1(void)
+{
+	static struct zmesh_agent_ctx ag;
+	static struct zmesh_wsc_session reg;
+	static uint8_t tx[1536], rep[1536];
+	const uint8_t ctrl[6] = { 2, 0, 0, 0, 0, 1 };
+	struct zmesh_cmdu_hdr hdr;
+	struct zmesh_tlv_index index;
+	struct zmesh_intent_ir cfg = { 0 };
+	struct zmesh_agent_backend_ops ops = g_mock_backend;
+	size_t len, n, i;
+
+	zmesh_agent_init(&ag, "br-lan", "/tmp/zmesh-agent");
+	ops.probe_radio = NULL; /* fixture below supplies the entire radio array */
+	assert(zmesh_agent_register_backend(&ag, &ops) == ZMESH_OK);
+	ag.radio_count = 3;
+	for (i = 0; i < 3; i++) {
+		ag.radios[i].ruid[0] = 2;
+		ag.radios[i].ruid[5] = (uint8_t)(10 + i);
+		ag.radios[i].band = i ? 1 : 0;
+		ag.radios[i].bw_mhz = i ? 160 : 20;
+		ag.radios[i].txpower_dbm = (int8_t)(18 + i);
+	}
+	ag.radios[2].aux_iot = true;
+	for (i = 0; i < 2; i++) {
+		const struct zmesh_tlv_span *c, *v;
+		const struct zmesh_radio_ir *r = &ag.radios[1-i];
+		assert(zmesh_1905_build_autocfg_resp(tx, sizeof(tx), &len,
+			(uint16_t)(10 + i), r->band, NULL) == ZMESH_OK);
+		assert(zmesh_agent_handle_cmdu(&ag, ctrl, tx, len, rep, sizeof(rep), &n) == ZMESH_OK);
+		assert(n && zmesh_cmdu_parse(rep, n, &hdr, &index) == ZMESH_OK);
+		c = zmesh_tlv_find(&index, ZMESH_TLV_AP_RADIO_BASIC_CAPS);
+		assert(c && c->len >= 11 && !memcmp(c->val, r->ruid, 6));
+		assert(c->val[8] == (i ? 81 : 115) && c->val[9] == r->txpower_dbm);
+		if (!i)
+			assert(c->val[c->len-3] == 129);
+		v = zmesh_tlv_find(&index, ZMESH_TLV_WSC);
+		assert(v && zmesh_wsc_parse_m1_tlv(v->val, v->len, &reg) == ZMESH_OK);
+		snprintf(cfg.ssid, sizeof(cfg.ssid), "Band-%u", r->band);
+		snprintf(cfg.passphrase, sizeof(cfg.passphrase), "example-123");
+		cfg.akm_mask = ZMESH_AKM_PSK2;
+		assert(zmesh_wsc_build_m2_cmdu(&reg, r->ruid, &cfg, 12U, NULL,
+			tx, sizeof(tx), &len) == ZMESH_OK);
+		/* Split within a TLV. A gap, another MID or a different peer
+		 * cannot complete the pending transaction. */
+		static uint8_t part[1536];
+		size_t cut = len / 2U;
+		const struct zmesh_tlv_span *cred;
+		assert(zmesh_cmdu_parse(tx, len, &hdr, &index) == ZMESH_OK);
+		cred = zmesh_tlv_find(&index, ZMESH_TLV_WSC);
+		assert(cred && len + cred->len + 3U < sizeof(part));
+		memcpy(part, tx, len - 3U);
+		memcpy(part + len - 3U, cred->val - 3U, cred->len + 3U);
+		memset(part + len + cred->len, 0, 3U);
+		assert(zmesh_agent_handle_cmdu(&ag, ctrl, part, len+cred->len+3U,
+					       rep, sizeof(rep), &n) == ZMESH_ERR_INVAL);
+		memset(part + len, 0, cred->len);
+		assert(zmesh_agent_handle_cmdu(&ag, ctrl, part, len+cred->len+3U,
+					       rep, sizeof(rep), &n) != ZMESH_OK);
+		assert(ag.wsc_completed == i && ag.intents_applied == i);
+		memcpy(part, tx, cut);
+		part[7] = 0;
+		assert(zmesh_agent_handle_cmdu(&ag, ctrl, part, cut, rep, sizeof(rep), &n) == ZMESH_OK);
+		assert(ag.wsc_completed == i);
+		memcpy(part, tx, 8U);
+		memcpy(part + 8, tx + cut, len - cut);
+		part[6] = 2;
+		assert(zmesh_agent_handle_cmdu(&ag, ctrl, part, len-cut+8, rep, sizeof(rep), &n) == ZMESH_ERR_PARSE);
+		part[6] = 1;
+		assert(zmesh_agent_handle_cmdu(&ag, r->ruid, part, len-cut+8, rep, sizeof(rep), &n) == ZMESH_ERR_AUTH);
+		tx[7] = 0;
+		assert(zmesh_agent_handle_cmdu(&ag, ctrl, tx, cut, rep, sizeof(rep), &n) == ZMESH_OK);
+		part[5] ^= 1;
+		assert(zmesh_agent_handle_cmdu(&ag, ctrl, part, len-cut+8, rep, sizeof(rep), &n) == ZMESH_ERR_PARSE);
+		part[5] ^= 1;
+		assert(zmesh_agent_handle_cmdu(&ag, ctrl, tx, cut, rep, sizeof(rep), &n) == ZMESH_OK);
+		assert(ag.wsc_completed == i);
+		assert(zmesh_agent_handle_cmdu(&ag, ctrl, part, len-cut+8, rep, sizeof(rep), &n) == ZMESH_OK);
+		assert(zmesh_agent_needs_search(&ag) == (i == 0));
+	}
+	assert(ag.wsc_completed == 2 && !ag.wsc_pending);
+	puts("[PASS] per-radio M1: 5 GHz first, independent M2, skip auxiliary radio");
+}
+#endif
+
 int main(void)
 {
+#ifndef ZMESH_NO_WSC
+	test_radio_m1();
+#endif
 	test_zero_backend_base();
 	test_commercial_easymesh_interop();
 	test_zmesh_ext_auto_upgrade_and_2pc();

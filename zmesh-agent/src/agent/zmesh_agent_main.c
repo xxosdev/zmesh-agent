@@ -151,10 +151,16 @@ static void broadcast_onboarding_burst(struct zmesh_agent_ctx *ag,
 		return;
 
 	for (i = 0U; i < ag->radio_count; ++i) {
-		uint8_t b = ag->radios[i].band;
+		size_t ri = i;
+#ifndef ZMESH_NO_WSC
+		ri = (ag->wsc_next + i) % ag->radio_count;
+		if (ag->wsc_pending && !(ag->wsc_pending & (1U << ri)))
+			continue;
+#endif
+		uint8_t b = ag->radios[ri].band;
 		uint8_t wire_band;
 
-		if (ag->radios[i].aux_iot)
+		if (ag->radios[ri].aux_iot || b > 2U)
 			continue;
 		if ((seen_bands & (uint8_t)(1U << b)) != 0U)
 			continue;
