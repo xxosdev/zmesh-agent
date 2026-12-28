@@ -82,6 +82,8 @@ struct zmesh_agent_backend_ops {
 	zmesh_err_t (*req_beacon)(const struct zmesh_beacon_req_ir *req,
 				  struct zmesh_beacon_rep_ir *rep_out,
 				  char *log_buf, size_t log_sz);
+	zmesh_err_t (*apply_fronthaul)(const struct zmesh_ext_fronthaul_msg *fh,
+				       char *log_buf, size_t log_sz);
 };
 
 struct zmesh_agent_ctx {
@@ -144,6 +146,7 @@ struct zmesh_agent_ctx {
 	struct zmesh_acl_block_slot           acl_blocks[ZMESH_AGENT_MAX_ACL_BLOCKS];
 	struct zmesh_nr_entry_ir              rx_nr_entries[ZMESH_MAX_NR_ENTRIES];
 	size_t                                rx_nr_count;
+	struct zmesh_ext_fronthaul_msg        fh_scratch;
 	char                                  last_log[160];
 
 #ifndef ZMESH_NO_WSC

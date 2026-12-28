@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 static char g_last_ssid[33];
 static uint32_t g_last_rollback_tx = 0U;
@@ -972,6 +973,220 @@ static void test_beacon_req_rep_roundtrip(void)
 	printf("[PASS] 802.11k Beacon Req/Rep roundtrip\n");
 }
 
+
+static struct zmesh_ext_fronthaul_msg g_last_fh;
+static unsigned g_fh_calls = 0U;
+
+static zmesh_err_t mock_apply_fronthaul(const struct zmesh_ext_fronthaul_msg *fh,
+					char *log_buf, size_t log_sz)
+{
+	g_last_fh = *fh;
+	g_fh_calls++;
+	if (log_buf && log_sz)
+		(void)snprintf(log_buf, log_sz, "mock fh ok");
+	return ZMESH_OK;
+}
+
+static void write_txt_file(const char *path, const char *txt)
+{
+	FILE *fp = fopen(path, "w");
+	assert(fp != NULL);
+	assert(fputs(txt, fp) >= 0);
+	fclose(fp);
+}
+
+static int read_int_file(const char *path)
+{
+	char buf[32] = "";
+	FILE *fp = fopen(path, "r");
+	assert(fp != NULL);
+	assert(fgets(buf, sizeof(buf), fp) != NULL);
+	fclose(fp);
+	return atoi(buf);
+}
+
+static void test_led_blue_yellow_and_locate_snap(void)
+{
+	char dir[] = "/tmp/zm_led_ut_XXXXXX";
+	char p[256], cmd[320];
+	struct zmesh_agent_ctx *ag;
+	struct zmesh_cmdu_writer w;
+	uint8_t tx[256], rx[256];
+	size_t tx_len = 0U, rx_len = 0U;
+	uint8_t ctrl_mac[6] = { 0x02, 0x10, 0x20, 0x30, 0x40, 0x50 };
+	const char *leds[] = { "led_blue", "net_blue", "led_yellow", "net_yellow" };
+	const char *init_b[] = { "1", "1", "0", "0" };
+	size_t i;
+
+	assert(mkdtemp(dir) != NULL);
+	for (i = 0U; i < 4U; ++i) {
+		(void)snprintf(p, sizeof(p), "mkdir -p %s/%s", dir, leds[i]);
+		assert(system(p) == 0);
+		(void)snprintf(p, sizeof(p), "%s/%s/brightness", dir, leds[i]);
+		write_txt_file(p, init_b[i]);
+		(void)snprintf(p, sizeof(p), "%s/%s/max_brightness", dir, leds[i]);
+		write_txt_file(p, "255");
+		(void)snprintf(p, sizeof(p), "%s/%s/trigger", dir, leds[i]);
+		write_txt_file(p, "[none] timer default-on\n");
+	}
+	assert(setenv("ZMESH_AGENT_LED_DIR", dir, 1) == 0);
+	ag = (struct zmesh_agent_ctx *)calloc(1, sizeof(*ag));
+	assert(ag != NULL);
+	zmesh_agent_init(ag, "br-lan", dir);
+	ag->controller_pinned = true;
+	memcpy(ag->controller_mac, ctrl_mac, 6U);
+
+	/* 1. ON without snapshot must keep yellow LEDs off */
+	zmesh_cmdu_init(&w, tx, sizeof(tx), ZMESH_CMDU_VENDOR_SPECIFIC, 1U,
+			ZMESH_1905_FLAG_LAST_FRAG);
+	assert(zmesh_ext_put_led_ctrl(&w, 1U, 0U, 0U) == ZMESH_OK);
+	assert(zmesh_cmdu_finish(&w, &tx_len) == ZMESH_OK);
+	assert(zmesh_agent_handle_cmdu(ag, ctrl_mac, tx, tx_len, rx, sizeof(rx), &rx_len) == ZMESH_OK);
+	(void)snprintf(p, sizeof(p), "%s/led_blue/brightness", dir);
+	assert(read_int_file(p) == 255);
+	(void)snprintf(p, sizeof(p), "%s/led_yellow/brightness", dir);
+	assert(read_int_file(p) == 0);
+	(void)snprintf(p, sizeof(p), "%s/net_yellow/brightness", dir);
+	assert(read_int_file(p) == 0);
+
+	/* Reset to exact initial state (1,1,0,0), then OFF -> ON must restore (1,1,0,0) */
+	for (i = 0U; i < 4U; ++i) {
+		(void)snprintf(p, sizeof(p), "%s/%s/brightness", dir, leds[i]);
+		write_txt_file(p, init_b[i]);
+	}
+	zmesh_cmdu_init(&w, tx, sizeof(tx), ZMESH_CMDU_VENDOR_SPECIFIC, 2U,
+			ZMESH_1905_FLAG_LAST_FRAG);
+	assert(zmesh_ext_put_led_ctrl(&w, 0U, 0U, 0U) == ZMESH_OK);
+	assert(zmesh_cmdu_finish(&w, &tx_len) == ZMESH_OK);
+	assert(zmesh_agent_handle_cmdu(ag, ctrl_mac, tx, tx_len, rx, sizeof(rx), &rx_len) == ZMESH_OK);
+	(void)snprintf(p, sizeof(p), "%s/led_blue/brightness", dir);
+	assert(read_int_file(p) == 0);
+	(void)snprintf(p, sizeof(p), "%s/net_blue/brightness", dir);
+	assert(read_int_file(p) == 0);
+
+	/* Locate while muted must restore muted state AND keep led-snap intact */
+	zmesh_cmdu_init(&w, tx, sizeof(tx), ZMESH_CMDU_VENDOR_SPECIFIC, 3U,
+			ZMESH_1905_FLAG_LAST_FRAG);
+	assert(zmesh_ext_put_led_ctrl(&w, 2U, 1U, 0U) == ZMESH_OK);
+	assert(zmesh_cmdu_finish(&w, &tx_len) == ZMESH_OK);
+	assert(zmesh_agent_handle_cmdu(ag, ctrl_mac, tx, tx_len, rx, sizeof(rx), &rx_len) == ZMESH_OK);
+	usleep(1300000U);
+	(void)snprintf(p, sizeof(p), "%s/led_blue/brightness", dir);
+	assert(read_int_file(p) == 0);
+	(void)snprintf(p, sizeof(p), "%s/led_yellow/brightness", dir);
+	assert(read_int_file(p) == 0);
+
+	/* ON restores exact (1,1,0,0) from preserved led-snap */
+	zmesh_cmdu_init(&w, tx, sizeof(tx), ZMESH_CMDU_VENDOR_SPECIFIC, 4U,
+			ZMESH_1905_FLAG_LAST_FRAG);
+	assert(zmesh_ext_put_led_ctrl(&w, 1U, 0U, 0U) == ZMESH_OK);
+	assert(zmesh_cmdu_finish(&w, &tx_len) == ZMESH_OK);
+	assert(zmesh_agent_handle_cmdu(ag, ctrl_mac, tx, tx_len, rx, sizeof(rx), &rx_len) == ZMESH_OK);
+	(void)snprintf(p, sizeof(p), "%s/led_blue/brightness", dir);
+	assert(read_int_file(p) == 1);
+	(void)snprintf(p, sizeof(p), "%s/net_blue/brightness", dir);
+	assert(read_int_file(p) == 1);
+	(void)snprintf(p, sizeof(p), "%s/led_yellow/brightness", dir);
+	assert(read_int_file(p) == 0);
+	(void)snprintf(p, sizeof(p), "%s/net_yellow/brightness", dir);
+	assert(read_int_file(p) == 0);
+
+	free(ag);
+	(void)unsetenv("ZMESH_AGENT_LED_DIR");
+	(void)snprintf(cmd, sizeof(cmd), "rm -rf %s", dir);
+	(void)system(cmd);
+	printf("[PASS] LED blue/yellow mutual exclusion & locate snapshot isolation\n");
+}
+
+static void test_sta_phy_and_fronthaul_sync_ext(void)
+{
+	struct zmesh_agent_ctx *ag;
+	struct zmesh_agent_backend_ops ops;
+	struct zmesh_cmdu_writer w;
+	struct zmesh_cmdu_hdr hdr;
+	struct zmesh_tlv_index *tlvs;
+	struct zmesh_ext_sta_phy_item phy_out[4];
+	struct zmesh_ext_fronthaul_msg fh, fh_out;
+	const uint8_t *pl;
+	size_t plen = 0U, nphy = 0U, tx_len = 0U;
+	uint8_t tx[768], ctrl_mac[6] = { 0x02, 0xaa, 0x00, 0x00, 0x00, 0x01 };
+	uint8_t sta_mac[6] = { 0x02, 0xbb, 0x00, 0x00, 0x00, 0x11 };
+
+	memset(&ops, 0, sizeof(ops));
+	ops.id = "mock_fh";
+	ops.name = "Mock FH";
+	ops.probe_radio = mock_probe;
+	ops.apply_fronthaul = mock_apply_fronthaul;
+
+	ag = (struct zmesh_agent_ctx *)calloc(1, sizeof(*ag));
+	tlvs = (struct zmesh_tlv_index *)calloc(1, sizeof(*tlvs));
+	assert(ag && tlvs);
+	zmesh_agent_init(ag, "br-lan", "/tmp");
+	assert(zmesh_agent_register_backend(ag, &ops) == ZMESH_OK);
+	assert(zmesh_agent_select_backend(ag, "mock_fh") == ZMESH_OK);
+	assert((zmesh_agent_local_ext_caps(ag) & ZMESH_EXT_CAP_FRONTHAUL_SYNC) != 0U);
+	ag->controller_pinned = true;
+	memcpy(ag->controller_mac, ctrl_mac, 6U);
+
+	/* STA_PHY append/parse roundtrip */
+	memset(&ag->stas[0], 0, sizeof(ag->stas[0]));
+	memcpy(ag->stas[0].mac, sta_mac, 6U);
+	ag->stas[0].phy_gen = 6U;
+	zmesh_cmdu_init(&w, tx, sizeof(tx), ZMESH_CMDU_ASSOC_STA_METRICS_R, 10U,
+			ZMESH_1905_FLAG_LAST_FRAG);
+	assert(zmesh_cmdu_finish(&w, &tx_len) == ZMESH_OK);
+	assert(zmesh_1905_append_sta_phy(tx, sizeof(tx), &tx_len, ag->stas, 1U) == ZMESH_OK);
+	assert(zmesh_cmdu_parse(tx, tx_len, &hdr, tlvs) == ZMESH_OK);
+	pl = zmesh_ext_find_sub(tlvs, ZMESH_EXT_SUB_STA_PHY, NULL, &plen);
+	assert(pl != NULL);
+	assert(zmesh_ext_parse_sta_phy(pl, plen, phy_out, 4U, &nphy) == ZMESH_OK);
+	assert(nphy == 1U && memcmp(phy_out[0].mac, sta_mac, 6U) == 0 && phy_out[0].phy_gen == 6U);
+
+	/* FRONTHAUL_SYNC encode/parse/dispatch */
+	memset(&fh, 0, sizeof(fh));
+	fh.guest_enabled = true;
+	fh.guest_isolate = true;
+	fh.guest_akm = ZMESH_AKM_PSK2;
+	(void)snprintf(fh.guest_ssid, sizeof(fh.guest_ssid), "Guest-Test");
+	(void)snprintf(fh.guest_key, sizeof(fh.guest_key), "12345678");
+	fh.iot_enabled = true;
+	fh.iot_akm = ZMESH_AKM_OPEN;
+	(void)snprintf(fh.iot_ssid, sizeof(fh.iot_ssid), "IoT-Test");
+	fh.acl_policy = 2U;
+	fh.acl_count = 1U;
+	memcpy(fh.acl_macs[0], sta_mac, 6U);
+
+	g_fh_calls = 0U;
+	zmesh_cmdu_init(&w, tx, sizeof(tx), ZMESH_CMDU_VENDOR_SPECIFIC, 11U,
+			ZMESH_1905_FLAG_LAST_FRAG);
+	assert(zmesh_ext_put_fronthaul_sync(&w, &fh, 0U) == ZMESH_OK);
+	assert(zmesh_cmdu_finish(&w, &tx_len) == ZMESH_OK);
+	assert(zmesh_cmdu_parse(tx, tx_len, &hdr, tlvs) == ZMESH_OK);
+	pl = zmesh_ext_find_sub(tlvs, ZMESH_EXT_SUB_FRONTHAUL_SYNC, NULL, &plen);
+	assert(pl != NULL);
+	assert(zmesh_ext_parse_fronthaul_sync(pl, plen, &fh_out) == ZMESH_OK);
+	assert(fh_out.guest_enabled && fh_out.guest_isolate && strcmp(fh_out.guest_ssid, "Guest-Test") == 0);
+	assert(fh_out.iot_enabled && strcmp(fh_out.iot_ssid, "IoT-Test") == 0 && fh_out.iot_key[0] == '\0');
+	assert(fh_out.acl_policy == 2U && fh_out.acl_count == 1U && memcmp(fh_out.acl_macs[0], sta_mac, 6U) == 0);
+
+	{
+		uint8_t rogue_mac[6] = { 0x02, 0xcc, 0x00, 0x00, 0x00, 0x99 };
+		ag->controller_pinned = false;
+		assert(zmesh_agent_handle_cmdu(ag, ctrl_mac, tx, tx_len, NULL, 0U, NULL) == ZMESH_ERR_AUTH);
+		assert(g_fh_calls == 0U);
+		ag->controller_pinned = true;
+		memcpy(ag->controller_mac, ctrl_mac, 6U);
+		assert(zmesh_agent_handle_cmdu(ag, rogue_mac, tx, tx_len, NULL, 0U, NULL) == ZMESH_ERR_AUTH);
+		assert(g_fh_calls == 0U);
+	}
+	assert(zmesh_agent_handle_cmdu(ag, ctrl_mac, tx, tx_len, NULL, 0U, NULL) == ZMESH_OK);
+	assert(g_fh_calls == 1U && strcmp(g_last_fh.guest_ssid, "Guest-Test") == 0);
+
+	free(tlvs);
+	free(ag);
+	printf("[PASS] ZMESH_EXT_SUB_STA_PHY & ZMESH_EXT_SUB_FRONTHAUL_SYNC roundtrip\n");
+}
+
 int main(void)
 {
 	test_zero_backend_base();
@@ -985,6 +1200,8 @@ int main(void)
 	test_split_band_ft_reapply();
 	test_apply_intent_resyncs_neighbors();
 	test_beacon_req_rep_roundtrip();
+	test_led_blue_yellow_and_locate_snap();
+	test_sta_phy_and_fronthaul_sync_ext();
 #ifndef ZMESH_NO_WSC
 	test_split_band_renew();
 #endif

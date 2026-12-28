@@ -751,8 +751,8 @@ static void test_t8_miwifi_meta_txpower_and_swconfig_ports(void)
 		assert(ops->probe_ports(ports, 8U, &pcnt) == ZMESH_OK);
 		assert(pcnt == 4U);
 		assert(strcmp(ports[0].label, "WAN") == 0 && ports[0].up && ports[0].speed_mbps == 1000U && ports[0].is_uplink);
-		assert(strcmp(ports[1].label, "LAN1") == 0 && !ports[1].up);
-		assert(strcmp(ports[2].label, "LAN2") == 0 && ports[2].up && ports[2].speed_mbps == 1000U);
+		assert(strcmp(ports[1].label, "LAN1") == 0 && !ports[1].up && !ports[1].is_uplink);
+		assert(strcmp(ports[2].label, "LAN2") == 0 && ports[2].up && ports[2].speed_mbps == 1000U && !ports[2].is_uplink);
 		assert(strcmp(ports[3].label, "LAN3") == 0 && !ports[3].up);
 
 		assert(setenv("PATH", orig_path, 1) == 0);
@@ -761,6 +761,341 @@ static void test_t8_miwifi_meta_txpower_and_swconfig_ports(void)
 	(void)snprintf(p, sizeof(p), "rm -rf \"%s\"", mroot);
 	(void)system(p);
 	printf("[PASS] UT8: MiWiFi model/vendor, live txpower, and swconfig port probing verified\n");
+}
+
+
+static void test_t9_qwrt_apply_radio_cfg_and_lan_uplink(void)
+{
+	char mroot[] = "/tmp/zmesh-miwifi-rcfg-XXXXXX";
+	char p[512], log_buf[128], cmd_log[512];
+	struct zmesh_port_ir ports[8];
+	struct zmesh_ext_radio_cfg_msg cfg;
+	const struct zmesh_agent_backend_ops *ops = zmesh_agent_backend_qwrt_ops();
+	size_t pcnt = 0U;
+	FILE *fp;
+
+	assert(ops->apply_radio_cfg != NULL);
+	assert(mkdtemp(mroot) != NULL);
+	(void)snprintf(p, sizeof(p),
+		       "mkdir -p %s/usr/share/xiaoqiang %s/etc/config %s/sbin %s/usr/sbin "
+		       "%s/sys/class/net/wifi1 %s/sys/class/net/wl0 %s/var/run %s/tmp",
+		       mroot, mroot, mroot, mroot, mroot, mroot, mroot, mroot);
+	assert(system(p) == 0);
+
+	(void)snprintf(p, sizeof(p), "%s/usr/sbin/cab_meshd", mroot);
+	fp = fopen(p, "w"); assert(fp); (void)fclose(fp);
+	(void)snprintf(p, sizeof(p), "%s/usr/share/xiaoqiang/xiaoqiang_version", mroot);
+	fp = fopen(p, "w"); assert(fp);
+	fputs("config core 'version'\n\toption ROM '1.0.73'\n\toption HARDWARE 'RA74'\n", fp);
+	(void)fclose(fp);
+	(void)snprintf(p, sizeof(p), "%s/etc/config/misc", mroot);
+	fp = fopen(p, "w"); assert(fp);
+	fputs("config misc 'sw_reg'\n\toption sw_wan_devid '1'\n\toption sw_lan_devid '1'\n"
+	      "\toption sw_wan_port '1'\n\toption sw_lan_ports '2 3 4'\n", fp);
+	(void)fclose(fp);
+	(void)snprintf(p, sizeof(p), "%s/sys/class/net/wl0/parent", mroot);
+	fp = fopen(p, "w"); assert(fp); fputs("wifi1\n", fp); (void)fclose(fp);
+	(void)snprintf(p, sizeof(p), "%s/sys/class/net/wl0/address", mroot);
+	fp = fopen(p, "w"); assert(fp); fputs("02:aa:bb:cc:dd:12\n", fp); (void)fclose(fp);
+
+	(void)snprintf(p, sizeof(p), "%s/sbin/swconfig", mroot);
+	fp = fopen(p, "w"); assert(fp);
+	fputs("#!/bin/sh\ncase \"$4\" in\n"
+	      "  1) echo 'port:1 link:down' ;;\n"
+	      "  2) echo 'port:2 link:up speed:1000baseT full-duplex' ;;\n"
+	      "  *) echo 'port:x link:down' ;;\nesac\n", fp);
+	(void)fclose(fp); assert(chmod(p, 0755) == 0);
+
+	(void)snprintf(p, sizeof(p), "%s/usr/sbin/iw", mroot);
+	fp = fopen(p, "w"); assert(fp);
+	fputs("#!/bin/sh\nprintf 'Interface wl0\\n\\tssid ZMesh-Test\\n\\tchannel 161 (5805 MHz), width: 80 MHz\\n\\ttxpower 29.00 dBm\\n'\n", fp);
+	(void)fclose(fp); assert(chmod(p, 0755) == 0);
+
+	(void)snprintf(p, sizeof(p), "%s/usr/sbin/uci", mroot);
+	fp = fopen(p, "w"); assert(fp);
+	fputs("#!/bin/sh\necho \"uci $*\" >> \"$ZMESH_QWRT_ROOT/tmp/rcfg.log\"\n"
+	      "if [ \"$1\" = \"-X\" ]; then\n"
+	      "  printf \"wireless.wifi0=wifi-device\\nwireless.wifi0.hwmode='11axg'\\nwireless.wifi0.channel='0'\\n\"\n"
+	      "  printf \"wireless.cfg023579=wifi-iface\\nwireless.cfg023579.device='wifi0'\\nwireless.cfg023579.ifname='wl1'\\n\"\n"
+	      "  printf \"wireless.miot_2G=wifi-iface\\nwireless.miot_2G.device='wifi0'\\nwireless.miot_2G.ifname='wl13'\\n\"\n"
+	      "  printf \"wireless.wifi1=wifi-device\\nwireless.wifi1.hwmode='11axa'\\nwireless.cfg043579.ifname='wl0'\\n\"\n"
+	      "fi\n", fp);
+	(void)fclose(fp); assert(chmod(p, 0755) == 0);
+
+	(void)snprintf(p, sizeof(p), "%s/usr/sbin/iwconfig", mroot);
+	fp = fopen(p, "w"); assert(fp);
+	fputs("#!/bin/sh\necho \"iwconfig $*\" >> \"$ZMESH_QWRT_ROOT/tmp/rcfg.log\"\n", fp);
+	(void)fclose(fp); assert(chmod(p, 0755) == 0);
+
+	(void)snprintf(p, sizeof(p), "%s/sbin/wifi", mroot);
+	fp = fopen(p, "w"); assert(fp);
+	fputs("#!/bin/sh\necho \"wifi $*\" >> \"$ZMESH_QWRT_ROOT/tmp/rcfg.log\"\n", fp);
+	(void)fclose(fp); assert(chmod(p, 0755) == 0);
+
+	zmesh_qwrt_set_sysroot(mroot);
+	{
+		char orig_path[512], new_path[768];
+		const char *op = getenv("PATH");
+		(void)snprintf(orig_path, sizeof(orig_path), "%s", op ? op : "/usr/bin:/bin");
+		(void)snprintf(new_path, sizeof(new_path), "%s/sbin:%s/usr/sbin:%s", mroot, mroot, orig_path);
+		assert(setenv("PATH", new_path, 1) == 0);
+
+		/* 1. AP-mode uplink: WAN down + LAN1 up -> LAN1 marked uplink */
+		assert(ops->probe_ports(ports, 8U, &pcnt) == ZMESH_OK && pcnt == 4U);
+		assert(!ports[0].is_uplink && ports[1].is_uplink && ports[1].up);
+
+		/* 2. Power-only change: live iwconfig, no wifi reload */
+		memset(&cfg, 0, sizeof(cfg));
+		cfg.band_bit = 1U; cfg.mask = ZMESH_EXT_RCFG_HAS_POWER; cfg.power_dbm = 24U;
+		assert(ops->apply_radio_cfg(&cfg, log_buf, sizeof(log_buf)) == ZMESH_OK);
+		(void)snprintf(p, sizeof(p), "%s/tmp/rcfg.log", mroot);
+		fp = fopen(p, "r"); assert(fp);
+		memset(cmd_log, 0, sizeof(cmd_log));
+		(void)fread(cmd_log, 1U, sizeof(cmd_log) - 1U, fp);
+		(void)fclose(fp);
+		assert(strstr(cmd_log, "uci set wireless.wifi1.txpower=24") != NULL);
+		assert(strstr(cmd_log, "uci set wireless.wifi1.txpwr=mid") != NULL);
+		assert(strstr(cmd_log, "uci commit wireless") != NULL);
+		assert(strstr(cmd_log, "iwconfig wl0 txpower 24") != NULL);
+		assert(strstr(cmd_log, "wifi ") == NULL);
+
+		/* 3. Channel + htmode change */
+		(void)unlink(p);
+		memset(&cfg, 0, sizeof(cfg));
+		cfg.band_bit = 1U; cfg.mask = ZMESH_EXT_RCFG_HAS_CHANNEL | ZMESH_EXT_RCFG_HAS_HTMODE;
+		cfg.channel = 161U; (void)snprintf(cfg.htmode, sizeof(cfg.htmode), "HE80");
+		assert(ops->apply_radio_cfg(&cfg, log_buf, sizeof(log_buf)) == ZMESH_OK);
+		fp = fopen(p, "r"); assert(fp);
+		memset(cmd_log, 0, sizeof(cmd_log));
+		(void)fread(cmd_log, 1U, sizeof(cmd_log) - 1U, fp);
+		(void)fclose(fp);
+		assert(strstr(cmd_log, "uci set wireless.wifi1.channel=161") != NULL);
+		assert(strstr(cmd_log, "uci set wireless.wifi1.autoch=0") != NULL);
+		assert(strstr(cmd_log, "uci set wireless.wifi1.bw=80") != NULL);
+		assert(strstr(cmd_log, "wifi up wifi1") != NULL);
+
+		/* 4. Re-enable disabled 2.4G radio resolves cfg023579 (skips miot_2G) */
+		(void)unlink(p);
+		memset(&cfg, 0, sizeof(cfg));
+		cfg.band_bit = 0U; cfg.mask = ZMESH_EXT_RCFG_HAS_DISABLED; cfg.disabled = 0U;
+		assert(ops->apply_radio_cfg(&cfg, log_buf, sizeof(log_buf)) == ZMESH_OK);
+		fp = fopen(p, "r"); assert(fp);
+		memset(cmd_log, 0, sizeof(cmd_log));
+		(void)fread(cmd_log, 1U, sizeof(cmd_log) - 1U, fp);
+		(void)fclose(fp);
+		assert(strstr(cmd_log, "uci set wireless.wifi0.disabled=0") != NULL);
+		assert(strstr(cmd_log, "uci set wireless.cfg023579.disabled=0") != NULL);
+		assert(strstr(cmd_log, "miot_2G") == NULL);
+		assert(strstr(cmd_log, "wifi up wifi0") != NULL);
+
+		assert(setenv("PATH", orig_path, 1) == 0);
+	}
+	zmesh_qwrt_set_sysroot("");
+	(void)snprintf(p, sizeof(p), "rm -rf \"%s\"", mroot);
+	(void)system(p);
+	printf("[PASS] UT9: QWRT/MiWiFi apply_radio_cfg & AP-mode LAN uplink detection verified\n");
+}
+
+
+static void ut10_write(const char *path, const char *txt)
+{
+	FILE *fp = fopen(path, "w");
+	assert(fp != NULL);
+	assert(fputs(txt, fp) >= 0);
+	(void)fclose(fp);
+}
+
+static void test_t10_wlanconfig_phy_and_apply_fronthaul(void)
+{
+	const struct zmesh_agent_backend_ops *ops = zmesh_agent_backend_qwrt_ops();
+	struct zmesh_sta_metric_ir stas[4];
+	uint8_t bssid[6] = { 0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x01 };
+	const char *wl_sample =
+		"ADDR AID CHAN TXRATE RXRATE RSSI MINRSSI MAXRSSI IDLE TXSEQ RXSEQ CAPS XCAPS ACAPS ERP STATE MAXRATE HTCAPS VHTCAPS ASSOCTIME IEs MODE RXNSS TXNSS PSMODE\n"
+		"02:11:22:33:44:55 1 161 1201M 866M -52 -60 -48 0 0 0 EPR cEWB NULL 0 b 1201000 AWPGSM LgGTRs 00:01:00 RSN IEEE80211_MODE_11AXA_HE80 2 2 1\n"
+		"02:11:22:33:44:66 2 161 866M 433M -62 -70 -55 0 0 0 EPR cEWB NULL 0 b 866000 AWPGSM LgGTRs 00:02:00 RSN IEEE80211_MODE_11AC_VHT80 2 2 1\n";
+	size_t n;
+	char mroot[] = "/tmp/zm_ut10_XXXXXX";
+	char p[256], log_buf[160], cmd_log[4096];
+	const char *orig_path = getenv("PATH");
+	char new_path[512];
+	struct zmesh_ext_fronthaul_msg fh;
+	FILE *fp;
+
+	n = zmesh_qwrt_parse_wlanconfig_sta(wl_sample, "wl0", bssid, 1U, stas, 4U);
+	assert(n == 2U);
+	assert(stas[0].phy_gen == 6U);
+	assert(stas[1].phy_gen == 5U);
+
+	assert(mkdtemp(mroot) != NULL);
+	(void)snprintf(p, sizeof(p),
+		       "mkdir -p %s/tmp %s/sbin %s/usr/sbin %s/usr/share/xiaoqiang %s/sys/class/net/wl0",
+		       mroot, mroot, mroot, mroot, mroot);
+	assert(system(p) == 0);
+	(void)snprintf(p, sizeof(p), "%s/usr/share/xiaoqiang/xiaoqiang_version", mroot);
+	ut10_write(p, "1.0");
+	(void)snprintf(p, sizeof(p), "%s/usr/sbin/cab_meshd", mroot);
+	ut10_write(p, "#!/bin/sh\nexit 0\n");
+
+	(void)snprintf(p, sizeof(p), "%s/sbin/uci", mroot);
+	ut10_write(p,
+		"#!/bin/sh\n"
+		"if [ \"$1\" = \"-X\" ] && [ \"$2\" = \"show\" ] && [ \"$3\" = \"wireless\" ]; then\n"
+		"  cat << 'EOF'\n"
+		"wireless.wifi0=wifi-device\n"
+		"wireless.wifi0.hwmode='11axg'\n"
+		"wireless.wifi0.disabled='1'\n"
+		"wireless.cfg02=wifi-iface\n"
+		"wireless.cfg02.device='wifi0'\n"
+		"wireless.cfg02.ifname='wl1'\n"
+		"wireless.cfg02.network='lan'\n"
+		"wireless.cfg02.mode='ap'\n"
+		"wireless.cfg02.macfilter='disabled'\n"
+		"wireless.wifi1=wifi-device\n"
+		"wireless.wifi1.hwmode='11axa'\n"
+		"wireless.wifi1.disabled='0'\n"
+		"wireless.wifi1.txpower='29'\n"
+		"wireless.cfg04=wifi-iface\n"
+		"wireless.cfg04.device='wifi1'\n"
+		"wireless.cfg04.ifname='wl0'\n"
+		"wireless.cfg04.network='lan'\n"
+		"wireless.cfg04.mode='ap'\n"
+		"wireless.cfg04.macfilter='disabled'\n"
+		"wireless.miot_2G=wifi-iface\n"
+		"wireless.miot_2G.device='wifi0'\n"
+		"wireless.miot_2G.ifname='wl13'\n"
+		"wireless.miot_2G.network='miot'\n"
+		"EOF\n"
+		"  exit 0\n"
+		"fi\n"
+		"echo \"uci $*\" >> \"$ZMESH_QWRT_ROOT/tmp/cmd.log\"\nexit 0\n");
+	(void)chmod(p, 0755);
+
+	(void)snprintf(p, sizeof(p), "%s/usr/sbin/cfg80211tool", mroot);
+	ut10_write(p, "#!/bin/sh\necho \"cfg80211tool $*\" >> \"$ZMESH_QWRT_ROOT/tmp/cmd.log\"\nexit 0\n");
+	(void)chmod(p, 0755);
+	(void)snprintf(p, sizeof(p), "%s/sbin/wifi", mroot);
+	ut10_write(p, "#!/bin/sh\necho \"wifi $*\" >> \"$ZMESH_QWRT_ROOT/tmp/cmd.log\"\nexit 0\n");
+	(void)chmod(p, 0755);
+	(void)snprintf(p, sizeof(p), "%s/usr/sbin/iwconfig", mroot);
+	ut10_write(p, "#!/bin/sh\necho \"iwconfig $*\" >> \"$ZMESH_QWRT_ROOT/tmp/cmd.log\"\nexit 0\n");
+	(void)chmod(p, 0755);
+
+	(void)snprintf(p, sizeof(p), "%s/tmp/cmd.log", mroot);
+	(void)snprintf(new_path, sizeof(new_path), "%s/sbin:%s/usr/sbin:%s", mroot, mroot, orig_path ? orig_path : "/usr/bin:/bin");
+	assert(setenv("PATH", new_path, 1) == 0);
+	zmesh_qwrt_set_sysroot(mroot);
+	zmesh_qwrt_set_options(false, true, ZMESH_QWRT_DEADMAN_DISABLE, "br-lan");
+
+	memset(&fh, 0, sizeof(fh));
+	fh.guest_enabled = true;
+	fh.guest_isolate = true;
+	(void)snprintf(fh.guest_ssid, sizeof(fh.guest_ssid), "Guest-UT");
+	(void)snprintf(fh.guest_key, sizeof(fh.guest_key), "12345678");
+	fh.iot_enabled = true;
+	(void)snprintf(fh.iot_ssid, sizeof(fh.iot_ssid), "IoT-UT");
+	fh.acl_policy = 2U;
+	fh.acl_count = 1U;
+	fh.acl_macs[0][0] = 0x02; fh.acl_macs[0][1] = 0xaa; fh.acl_macs[0][2] = 0xbb;
+	fh.acl_macs[0][3] = 0xcc; fh.acl_macs[0][4] = 0xdd; fh.acl_macs[0][5] = 0xee;
+
+	assert(ops->apply_fronthaul != NULL);
+	assert(ops->apply_fronthaul(&fh, log_buf, sizeof(log_buf)) == ZMESH_OK);
+	memset(cmd_log, 0, sizeof(cmd_log));
+	fp = fopen(p, "r");
+	assert(fp != NULL);
+	(void)fread(cmd_log, 1, sizeof(cmd_log) - 1U, fp);
+	fclose(fp);
+
+	assert(strstr(cmd_log, "cfg80211tool wl0 maccmd_sec 3") != NULL);
+	assert(strstr(cmd_log, "cfg80211tool wl0 addmac_sec 02:aa:bb:cc:dd:ee") != NULL);
+	assert(strstr(cmd_log, "cfg80211tool wl0 maccmd_sec 2") != NULL);
+	assert(strstr(cmd_log, "uci set wireless.cfg04.macfilter=deny") != NULL);
+	assert(strstr(cmd_log, "uci add_list wireless.cfg04.maclist=02:aa:bb:cc:dd:ee") != NULL);
+	assert(strstr(cmd_log, "uci set wireless.zmesh_guest_wifi1.ifname=wl02") != NULL);
+	assert(strstr(cmd_log, "uci set wireless.zmesh_guest_wifi1.ssid=Guest-UT") != NULL);
+	assert(strstr(cmd_log, "uci set wireless.zmesh_guest_wifi1.ap_isolate=1") != NULL);
+	assert(strstr(cmd_log, "zmesh_iot_wifi0") == NULL); /* disabled wifi0 untouched */
+	assert(strstr(cmd_log, "wifi up wifi1") != NULL);
+	assert(strstr(cmd_log, "wifi up wifi0") == NULL);
+	assert(strstr(cmd_log, "iwconfig wl0 txpower 29") != NULL);
+
+	assert(setenv("PATH", orig_path, 1) == 0);
+	zmesh_qwrt_set_sysroot("");
+	(void)snprintf(p, sizeof(p), "rm -rf \"%s\"", mroot);
+	(void)system(p);
+	printf("[PASS] UT10: wlanconfig phy_gen & qwrt_apply_fronthaul (ACL + Guest + disabled radio guard)\n");
+}
+
+
+static void test_t11_disabled_radio_probe_and_1905_nbss0(void)
+{
+	char mroot[] = "/tmp/zm_ut11_XXXXXX";
+	char p[256];
+	const struct zmesh_agent_backend_ops *ops = zmesh_agent_backend_qwrt_ops();
+	struct zmesh_radio_ir rads[ZMESH_MAX_RADIOS];
+	size_t rcnt = 0U, len = 0U;
+	uint8_t al[6] = { 0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x01 };
+	uint8_t buf[1024];
+	struct zmesh_cmdu_hdr hdr;
+	struct zmesh_tlv_index tlvs;
+	const struct zmesh_tlv_span *ob;
+	bool saw_2g_dis = false, saw_5g_up = false;
+	size_t i, pos;
+
+	assert(mkdtemp(mroot) != NULL);
+	(void)snprintf(p, sizeof(p),
+		       "mkdir -p %s/sys/class/net/wifi0 %s/sys/class/net/wifi1 %s/sys/class/net/wl0 %s/var/run",
+		       mroot, mroot, mroot, mroot);
+	assert(system(p) == 0);
+	(void)snprintf(p, sizeof(p), "%s/sys/class/net/wifi0/address", mroot);
+	ut10_write(p, "02:aa:bb:cc:dd:02\n");
+	(void)snprintf(p, sizeof(p), "%s/sys/class/net/wifi0/supported_bands", mroot);
+	ut10_write(p, "2GHz/\n");
+	(void)snprintf(p, sizeof(p), "%s/sys/class/net/wifi0/2g_maxchwidth", mroot);
+	ut10_write(p, "40\n");
+	(void)snprintf(p, sizeof(p), "%s/sys/class/net/wifi0/hwcaps", mroot);
+	ut10_write(p, "802.11bgn/ax\n");
+	(void)snprintf(p, sizeof(p), "%s/sys/class/net/wifi1/address", mroot);
+	ut10_write(p, "02:aa:bb:cc:dd:03\n");
+	(void)snprintf(p, sizeof(p), "%s/sys/class/net/wifi1/supported_bands", mroot);
+	ut10_write(p, "5GHz/\n");
+	(void)snprintf(p, sizeof(p), "%s/sys/class/net/wifi1/hwcaps", mroot);
+	ut10_write(p, "802.11an/ac/ax\n");
+	(void)snprintf(p, sizeof(p), "%s/sys/class/net/wl0/parent", mroot);
+	ut10_write(p, "wifi1\n");
+	(void)snprintf(p, sizeof(p), "%s/sys/class/net/wl0/address", mroot);
+	ut10_write(p, "02:aa:bb:cc:dd:03\n");
+
+	zmesh_qwrt_set_sysroot(mroot);
+	assert(ops->probe_radios(rads, ZMESH_MAX_RADIOS, &rcnt, NULL, 0U, NULL, 0U) == ZMESH_OK);
+	assert(rcnt == 2U);
+	for (i = 0U; i < rcnt; ++i) {
+		if (rads[i].band == 0U) {
+			assert(rads[i].disabled && rads[i].ifname[0] == '\0' && rads[i].bw_mhz == 40U);
+			saw_2g_dis = true;
+		} else if (rads[i].band == 1U) {
+			assert(!rads[i].disabled && strcmp(rads[i].ifname, "wl0") == 0);
+			saw_5g_up = true;
+		}
+	}
+	assert(saw_2g_dis && saw_5g_up);
+
+	assert(zmesh_1905_build_topo_resp_full(buf, sizeof(buf), &len, 1U, al,
+					       ZMESH_MAP_SVC_AGENT, "Mi", "Xiaomi", "RA74",
+					       rads, rcnt, NULL, 0U, NULL, NULL) == ZMESH_OK);
+	assert(zmesh_cmdu_parse(buf, len, &hdr, &tlvs) == ZMESH_OK);
+	ob = zmesh_tlv_find(&tlvs, ZMESH_TLV_AP_OPER_BSS);
+	assert(ob != NULL && ob->len >= 1U && ob->val[0] == 2U);
+	pos = 1U;
+	assert(ob->val[pos + 6U] == 0U); /* wifi0 nbss == 0 */
+	pos += 7U;
+	assert(ob->val[pos + 6U] == 1U); /* wifi1 nbss == 1 */
+
+	zmesh_qwrt_set_sysroot("");
+	(void)snprintf(p, sizeof(p), "rm -rf \"%s\"", mroot);
+	(void)system(p);
+	printf("[PASS] UT11: disabled 2.4G radio probe & 0x83 nbss=0 encoding verified\n");
 }
 
 int main(void)
@@ -775,6 +1110,9 @@ int main(void)
 	test_t6_mtk_btm_acl_hnat_and_ppe_safe_apcli();
 	test_t7_brforward_4soc_backhaul_and_loop_reconcile();
 	test_t8_miwifi_meta_txpower_and_swconfig_ports();
+	test_t9_qwrt_apply_radio_cfg_and_lan_uplink();
+	test_t10_wlanconfig_phy_and_apply_fronthaul();
+	test_t11_disabled_radio_probe_and_1905_nbss0();
 
 	if (g_root[0]) {
 		(void)snprintf(cmd, sizeof(cmd), "rm -rf \"%s\"", g_root);
