@@ -151,6 +151,13 @@ struct zmesh_agent_ctx {
 
 #ifndef ZMESH_NO_WSC
 	struct zmesh_wsc_session              wsc;
+	uint8_t                               wsc_next;
+	uint8_t                               wsc_pending;
+	uint8_t                               wsc_selected;
+	uint8_t                               wsc_fid;
+	struct zmesh_intent_ir                wsc_profiles[3];
+	size_t                                wsc_used;
+	uint8_t                               wsc_rx[8192];
 #endif
 	uint64_t                              rx_frames;
 	uint64_t                              tx_frames;

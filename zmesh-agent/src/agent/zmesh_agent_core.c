@@ -542,6 +542,12 @@ static void pin_controller(struct zmesh_agent_ctx *ag, const uint8_t src_mac[6],
 {
 	if (ag->controller_pinned && memcmp(ag->controller_mac, src_mac, 6U) != 0)
 		ag->controller_new = true;
+#ifndef ZMESH_NO_WSC
+	if (memcmp(ag->controller_mac, src_mac, 6U) != 0) {
+		ag->wsc_pending = 0U;
+		zmesh_wsc_session_clear(&ag->wsc);
+	}
+#endif
 	memcpy(ag->controller_mac, src_mac, 6U);
 	ag->controller_pinned    = true;
 	ag->controller_pin_stale = false;
@@ -1995,6 +2001,108 @@ static void handle_assoc_ctrl_tlv(struct zmesh_agent_ctx *ag,
 	}
 }
 
+#ifndef ZMESH_NO_WSC
+/* Keep only one live session. Rotate the next Search after a timeout so
+ * that a fast response on the first band cannot starve other radios. */
+static zmesh_err_t radio_m1(struct zmesh_agent_ctx *ag, const struct zmesh_tlv_index *tlvs,
+			    struct zmesh_ext_caps_msg *ext, uint64_t now_ms,
+			    uint8_t *out, size_t cap, size_t *len)
+{
+	const struct zmesh_tlv_span *fb = zmesh_tlv_find(tlvs, ZMESH_TLV_SUPPORTED_FREQ_BAND);
+	size_t n, count = ag->radio_count;
+	zmesh_err_t rc;
+
+	if (count > ZMESH_MAX_RADIOS || (fb && fb->len != 1U))
+		return ZMESH_ERR_PARSE;
+	fill_local_ext_caps(ag, ext);
+	zmesh_wsc_set_device_info(ag->vendor, ag->model, ag->gpon_sn);
+	ag->wsc_selected = 0U;
+	if (!ag->wsc_pending && count > 1U) {
+		for (n = 0U; n < count; n++)
+			if (!ag->radios[n].aux_iot && ag->radios[n].band <= 2U &&
+			    !zmesh_mac_is_zero(ag->radios[n].ruid))
+				ag->wsc_pending |= (uint8_t)(1U << n);
+	}
+	if (!count) {
+		rc = zmesh_wsc_build_m1_cmdu(&ag->wsc, ag->al_mac, ag->al_mac,
+					     ++ag->mid_seq, ext, out, cap, len);
+	} else {
+		for (n = 0U; n < count; n++) {
+			size_t idx = (ag->wsc_next + n) % count;
+			const struct zmesh_radio_ir *r = &ag->radios[idx];
+			uint8_t wire = r->band == 2U ? ZMESH_1905_BAND_6G : r->band;
+
+			if (r->aux_iot || r->band > 2U || zmesh_mac_is_zero(r->ruid) ||
+			    (count > 1U && fb && fb->val[0] != wire))
+				continue;
+			if (ag->wsc_pending && !(ag->wsc_pending & (1U << idx)))
+				continue;
+			ag->wsc_selected = (uint8_t)(1U << idx);
+			rc = zmesh_wsc_build_radio_m1(&ag->wsc, ag->al_mac, r,
+						       ++ag->mid_seq, ext, out, cap, len);
+			if (rc == ZMESH_OK)
+				ag->wsc_next = (uint8_t)((idx + 1U) % count);
+			break;
+		}
+		if (n == count)
+			return ZMESH_OK;
+	}
+	if (rc == ZMESH_OK) {
+		ag->wsc_used = 0U;
+		ag->wsc_inflight_until_ms = now_ms + 5000ULL;
+		ag->tx_frames++;
+	}
+	return rc;
+}
+#endif
+
+#ifndef ZMESH_NO_WSC
+/* Only buffer WSC from the pinned peer, in order, within one M1 window.
+ * Keep TLV bytes intact: non-final fragments need not contain an EOM. */
+static zmesh_err_t collect_wsc(struct zmesh_agent_ctx *ag, const uint8_t src[6],
+			       const uint8_t **buf, size_t *len)
+{
+	const uint8_t *p = *buf;
+	size_t n = *len;
+	bool last = (p[7] & ZMESH_1905_FLAG_LAST_FRAG) != 0U;
+
+	if (!p[6] && last)
+		return ZMESH_OK;
+	if (!ag->controller_pinned || memcmp(src, ag->controller_mac, 6U) ||
+	    !ag->wsc.active || zmesh_mono_ms() >= ag->wsc_inflight_until_ms)
+		return ZMESH_ERR_AUTH;
+	if (!p[6]) {
+		memcpy(ag->wsc_rx, p, 8U);
+		ag->wsc_used = 8U;
+		ag->wsc_fid = 0U;
+	}
+	if (!ag->wsc_used || p[6] != ag->wsc_fid || p[6] >= 16U ||
+	    memcmp(p, ag->wsc_rx, 6U) || n <= 8U || n - 8U > sizeof(ag->wsc_rx) - ag->wsc_used) {
+		ag->wsc_used = 0U;
+		return ZMESH_ERR_PARSE;
+	}
+	memcpy(ag->wsc_rx + ag->wsc_used, p + 8U, n - 8U);
+	ag->wsc_used += n - 8U;
+	ag->wsc_fid++;
+	if (!last) {
+		*len = 0U;
+		return ZMESH_OK;
+	}
+	ag->wsc_rx[7] = p[7];
+	*buf = ag->wsc_rx;
+	*len = ag->wsc_used;
+	ag->wsc_used = 0U;
+	/* A premature EOM could silently hide the remaining credentials. */
+	for (size_t pos = 8U; pos + 3U <= *len; ) {
+		size_t size = ((size_t)(*buf)[pos+1] << 8) | (*buf)[pos+2];
+		if (!(*buf)[pos])
+			return !size && pos + 3U == *len ? ZMESH_OK : ZMESH_ERR_PARSE;
+		pos += 3U + size;
+	}
+	return ZMESH_ERR_PARSE;
+}
+#endif
+
 zmesh_err_t zmesh_agent_handle_cmdu(struct zmesh_agent_ctx *ag,
 				    const uint8_t src_mac[6],
 				    const uint8_t *cmdu, size_t cmdu_len,
@@ -2012,6 +2120,13 @@ zmesh_err_t zmesh_agent_handle_cmdu(struct zmesh_agent_ctx *ag,
 	if (!ag || !src_mac || !cmdu || cmdu_len < ZMESH_1905_HDR_LEN)
 		return ZMESH_ERR_INVAL;
 	tlvs = &ag->rx_tlvs;
+#ifndef ZMESH_NO_WSC
+	if ((((unsigned)cmdu[2] << 8) | cmdu[3]) == ZMESH_CMDU_AP_AUTOCFG_WSC) {
+		rc = collect_wsc(ag, src_mac, &cmdu, &cmdu_len);
+		if (rc != ZMESH_OK || !cmdu_len)
+			return rc;
+	}
+#endif
 
 	rc = zmesh_cmdu_parse(cmdu, cmdu_len, &hdr, tlvs);
 	if (rc != ZMESH_OK)
@@ -2067,23 +2182,10 @@ zmesh_err_t zmesh_agent_handle_cmdu(struct zmesh_agent_ctx *ag,
 		pin_controller(ag, src_mac, now_ms);
 #ifndef ZMESH_NO_WSC
 		/* QWRT-038: 5s inflight guard prevents dual-band 0x0008 overwriting active DH keypair */
-		if (ag->wsc.active && now_ms < ag->wsc_inflight_until_ms)
+		if (now_ms < ag->wsc_inflight_until_ms)
 			return ZMESH_OK;
-		if (reply_buf && reply_cap >= 512U) {
-			const uint8_t *ruid = (ag->radio_count > 0U &&
-					       !zmesh_mac_is_zero(ag->radios[0].ruid)) ?
-					      ag->radios[0].ruid : ag->al_mac;
-			fill_local_ext_caps(ag, &ext);
-			zmesh_wsc_set_device_info(ag->vendor, ag->model, ag->gpon_sn);
-			rc = zmesh_wsc_build_m1_cmdu(&ag->wsc, ag->al_mac, ruid,
-						     ++ag->mid_seq, &ext,
-						     reply_buf, reply_cap, reply_len);
-			if (rc == ZMESH_OK) {
-				ag->wsc_inflight_until_ms = now_ms + 5000ULL;
-				ag->tx_frames++;
-			}
-			return rc;
-		}
+		if (reply_buf && reply_cap >= 512U)
+			return radio_m1(ag, tlvs, &ext, now_ms, reply_buf, reply_cap, reply_len);
 #endif
 		return ZMESH_OK;
 	}
@@ -2109,21 +2211,8 @@ zmesh_err_t zmesh_agent_handle_cmdu(struct zmesh_agent_ctx *ag,
 		pin_controller(ag, src_mac, now_ms);
 		ag->wsc_inflight_until_ms = 0ULL;
 #ifndef ZMESH_NO_WSC
-		if (reply_buf && reply_cap >= 512U) {
-			const uint8_t *ruid = (ag->radio_count > 0U &&
-					       !zmesh_mac_is_zero(ag->radios[0].ruid)) ?
-					      ag->radios[0].ruid : ag->al_mac;
-			fill_local_ext_caps(ag, &ext);
-			zmesh_wsc_set_device_info(ag->vendor, ag->model, ag->gpon_sn);
-			rc = zmesh_wsc_build_m1_cmdu(&ag->wsc, ag->al_mac, ruid,
-						     ++ag->mid_seq, &ext,
-						     reply_buf, reply_cap, reply_len);
-			if (rc == ZMESH_OK) {
-				ag->wsc_inflight_until_ms = now_ms + 5000ULL;
-				ag->tx_frames++;
-			}
-			return rc;
-		}
+		if (reply_buf && reply_cap >= 512U)
+			return radio_m1(ag, tlvs, &ext, now_ms, reply_buf, reply_cap, reply_len);
 #endif
 		if (reply_buf && reply_cap >= 128U)
 			return zmesh_agent_build_autocfg_search(ag, band, reply_buf,
@@ -2134,10 +2223,17 @@ zmesh_err_t zmesh_agent_handle_cmdu(struct zmesh_agent_ctx *ag,
 #ifndef ZMESH_NO_WSC
 	if (hdr.msg_type == ZMESH_CMDU_AP_AUTOCFG_WSC) {
 		struct zmesh_intent_ir intent;
-		char log_buf[128];
-		size_t ti, applied = 0U, found = 0U;
+		char log_buf[128] = { 0 };
+		size_t ti, applied = 0U, found = 0U, profiles = 0U;
+		uint8_t bands = 0U;
+		bool legacy = false;
 		zmesh_err_t last_err = ZMESH_ERR_PARSE;
 		bool was_due = ag->config_due, retry = false;
+		uint8_t done = 0U;
+
+		if (!ag->controller_pinned || memcmp(src_mac, ag->controller_mac, 6U) ||
+		    !ag->wsc.active || now_ms >= ag->wsc_inflight_until_ms)
+			return ZMESH_ERR_AUTH;
 
 		for (ti = 0U; ti < tlvs->count; ++ti) {
 			if (tlvs->items[ti].type != ZMESH_TLV_WSC)
@@ -2150,8 +2246,8 @@ zmesh_err_t zmesh_agent_handle_cmdu(struct zmesh_agent_ctx *ag,
 			if (rc == ZMESH_ERR_UNSUPPORTED)
 				continue; /* Skip Multi-AP teardown / backhaul-only BSS */
 			if (rc != ZMESH_OK) {
-				last_err = rc;
-				continue;
+				zmesh_wipe_secret(ag->wsc_profiles, sizeof(ag->wsc_profiles));
+				return rc;
 			}
 			if (ag->configured) {
 				/* WSC M2 carries no 11r attribute; preserve known FT policy until 0x0B sync */
@@ -2159,8 +2255,36 @@ zmesh_err_t zmesh_agent_handle_cmdu(struct zmesh_agent_ctx *ag,
 				if (ag->current_intent.mdid != 0U)
 					intent.mdid = ag->current_intent.mdid;
 			}
-			intent.tx_id = (uint32_t)(++ag->wsc_completed);
-			record_applied_intent(ag, &intent);
+			if (ag->wsc_pending && !intent.band_mask) {
+				const struct zmesh_tlv_span *id = zmesh_tlv_find(tlvs, ZMESH_TLV_AP_RADIO_ID);
+				size_t ri;
+				/* Legacy registrars may use the controller address for all radios. */
+				if (id && id->len == 6U && !memcmp(id->val, src_mac, 6U))
+					legacy = true;
+				for (ri = 0U; ri < ag->radio_count; ri++)
+					if (ag->wsc_selected == (1U << ri) && id && id->len == 6U &&
+					    !memcmp(id->val, ag->radios[ri].ruid, 6U))
+						intent.band_mask = (uint8_t)(1U << ag->radios[ri].band);
+				if (!legacy && !intent.band_mask) {
+					zmesh_wipe_secret(ag->wsc_profiles, sizeof(ag->wsc_profiles));
+					return ZMESH_ERR_PARSE;
+				}
+			}
+			/* These backends have one fronthaul per band. Do not let a
+			 * later SSID silently replace an earlier one on that band. */
+			uint8_t mask = intent.band_mask ? intent.band_mask : 7U;
+			if (profiles >= 3U || (bands & mask)) {
+				zmesh_wipe_secret(ag->wsc_profiles, sizeof(ag->wsc_profiles));
+				return ZMESH_ERR_INVAL;
+			}
+			bands |= mask;
+			ag->wsc_profiles[profiles++] = intent;
+		}
+		for (ti = 0U; ti < profiles; ti++) {
+			intent = ag->wsc_profiles[ti];
+			log_buf[0] = 0;
+			zmesh_wipe_secret(&ag->wsc_profiles[ti], sizeof(intent));
+			intent.tx_id = (uint32_t)(ag->wsc_completed + 1U);
 			ag->wsc_inflight_until_ms = 0ULL;
 			ag->pending_2pc_armed = true;
 			ag->pending_tx_id = intent.tx_id;
@@ -2168,18 +2292,33 @@ zmesh_err_t zmesh_agent_handle_cmdu(struct zmesh_agent_ctx *ag,
 			ag->pending_armed_ms = now_ms;
 			rc = zmesh_agent_apply_intent(ag, &intent, log_buf, sizeof(log_buf));
 			if (rc == ZMESH_OK) {
+				size_t ri;
+				record_applied_intent(ag, &intent);
+				ag->wsc_completed++;
+				applied++;
+				for (ri = 0U; ri < ag->radio_count; ri++)
+					if (ag->radios[ri].band <= 2U &&
+					    (intent.band_mask & (1U << ag->radios[ri].band)))
+						done |= (uint8_t)(1U << ri);
 				/* WSC M2 has no 2PC_COMMIT phase from controller; disarm deadman immediately */
 				char cbuf[64] = "";
 				(void)zmesh_agent_confirm_2pc(ag, intent.tx_id, cbuf, sizeof(cbuf));
 				ag->pending_2pc_armed = false;
 			} else {
+				last_err = rc;
 				ag->pending_2pc_armed = false;
 				/* No radio for it or not a valid config: the next M2 is no better */
 				if (rc != ZMESH_ERR_NOENT && rc != ZMESH_ERR_INVAL &&
 				    rc != ZMESH_ERR_UNSUPPORTED)
 					retry = true;
 			}
-			applied++;
+		}
+		if (legacy && applied)
+			ag->wsc_pending = 0U;
+		ag->wsc_pending &= (uint8_t)~done;
+		if (ag->wsc_pending && applied > 0U) {
+			ag->configured = false;
+			retry = true;
 		}
 		/* One band done does not make up for another one that failed */
 		if (retry) {

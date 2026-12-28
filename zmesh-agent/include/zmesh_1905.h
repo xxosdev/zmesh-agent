@@ -307,6 +307,11 @@ void        zmesh_wsc_set_device_info(const char *vendor,
 				      const char *model,
 				      const char *serial);
 void        zmesh_wsc_session_clear(struct zmesh_wsc_session *sess);
+zmesh_err_t zmesh_wsc_build_radio_m1(struct zmesh_wsc_session *sess,
+				    const uint8_t al_mac[6], const struct zmesh_radio_ir *radio,
+				    uint16_t mid,
+				    const struct zmesh_ext_caps_msg *opt_ext,
+				    uint8_t *buf, size_t cap, size_t *out_len);
 zmesh_err_t zmesh_wsc_build_m1_cmdu(struct zmesh_wsc_session *sess,
 				    const uint8_t al_mac[6], const uint8_t ruid[6],
 				    uint16_t mid,
