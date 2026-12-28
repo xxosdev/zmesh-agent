@@ -118,7 +118,9 @@ typedef enum {
 	ZMESH_EXT_SUB_FW_UPGRADE    = 0x10,
 	ZMESH_EXT_SUB_FW_STATUS     = 0x11,
 	ZMESH_EXT_SUB_BEACON_REQ    = 0x12,
-	ZMESH_EXT_SUB_BEACON_REP    = 0x13
+	ZMESH_EXT_SUB_BEACON_REP    = 0x13,
+	ZMESH_EXT_SUB_STA_PHY       = 0x14,
+	ZMESH_EXT_SUB_FRONTHAUL_SYNC = 0x15
 } zmesh_ext_subtype_t;
 
 #define ZMESH_EXT_CAP_EASYMESH_R2       (1U << 0)
@@ -138,6 +140,7 @@ typedef enum {
 #define ZMESH_EXT_CAP_LED_STATE_VALID   (1U << 13)
 #define ZMESH_EXT_CAP_LED_STATE_ON      (1U << 14)
 #define ZMESH_EXT_CAP_BEACON_REPORT     (1U << 15)
+#define ZMESH_EXT_CAP_FRONTHAUL_SYNC    (1U << 16)
 
 typedef enum {
 	ZMESH_2PC_PREPARE  = 1,
@@ -529,6 +532,50 @@ bool        zmesh_parse_wifitool_bcnrpt_line(const char *line,
 					     uint8_t bssid_out[6],
 					     int8_t *rssi_dbm_out,
 					     uint8_t *channel_out);
+
+
+/* ZMesh-Ext SubType 0x14: Associated STA PHY generation telemetry */
+struct zmesh_ext_sta_phy_item {
+	uint8_t mac[6];
+	uint8_t phy_gen; /* 0=unknown, 1=legacy, 4=11n, 5=11ac, 6=11ax, 7=11be */
+};
+
+zmesh_err_t zmesh_ext_put_sta_phy(struct zmesh_cmdu_writer *w,
+				  const struct zmesh_ext_sta_phy_item *items,
+				  size_t count, uint8_t flags);
+zmesh_err_t zmesh_ext_parse_sta_phy(const uint8_t *payload, size_t len,
+				    struct zmesh_ext_sta_phy_item *out,
+				    size_t max_items, size_t *count_out);
+
+/* ZMesh-Ext SubType 0x15: Guest / 2.4G IoT SSID & Global MAC ACL sync */
+#define ZMESH_EXT_ACL_MAX        32U
+#define ZMESH_EXT_FH_F_GUEST_EN  0x01U
+#define ZMESH_EXT_FH_F_IOT_EN    0x02U
+#define ZMESH_EXT_FH_F_GUEST_ISO 0x04U
+
+struct zmesh_ext_fronthaul_msg {
+	bool     guest_enabled;
+	bool     guest_isolate;
+	uint8_t  guest_akm;
+	char     guest_ssid[33];
+	char     guest_key[65];
+	bool     iot_enabled;
+	uint8_t  iot_akm;
+	char     iot_ssid[33];
+	char     iot_key[65];
+	uint8_t  acl_policy; /* 0=off, 1=allow, 2=deny */
+	uint8_t  acl_count;
+	uint8_t  acl_macs[ZMESH_EXT_ACL_MAX][6];
+};
+
+zmesh_err_t zmesh_ext_put_fronthaul_sync(struct zmesh_cmdu_writer *w,
+					 const struct zmesh_ext_fronthaul_msg *msg,
+					 uint8_t flags);
+zmesh_err_t zmesh_ext_parse_fronthaul_sync(const uint8_t *payload, size_t len,
+					   struct zmesh_ext_fronthaul_msg *out);
+zmesh_err_t zmesh_1905_append_sta_phy(uint8_t *buf, size_t cap, size_t *io_len,
+				      const struct zmesh_sta_metric_ir *stas,
+				      size_t sta_count);
 
 #ifdef __cplusplus
 }

@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/wait.h>
@@ -481,6 +482,8 @@ zmesh_err_t zmesh_agent_apply_radio_cfg(struct zmesh_agent_ctx *ag,
 		return ZMESH_ERR_UNSUPPORTED;
 	}
 	rc = ops->apply_radio_cfg(cfg, log_buf, log_sz);
+	if (rc == ZMESH_OK)
+		(void)zmesh_agent_refresh_telemetry(ag);
 	if (log_buf && log_sz > 0U && log_buf[0])
 		(void)snprintf(ag->last_log, sizeof(ag->last_log), "%s", log_buf);
 	return rc;
@@ -628,6 +631,58 @@ void zmesh_agent_tick(struct zmesh_agent_ctx *ag, uint64_t now_ms)
 
 /* ---------------- Dual-Mode Protocol Engine ---------------- */
 
+static const char *agent_led_root(void)
+{
+	const char *env = getenv("ZMESH_AGENT_LED_DIR");
+	return (env && env[0]) ? env : "/sys/class/leds";
+}
+
+static bool agent_str_ci_contains(const char *hay, const char *needle)
+{
+	size_t nlen;
+	if (!hay || !needle)
+		return false;
+	nlen = strlen(needle);
+	for (; *hay; ++hay) {
+		size_t i = 0U;
+		while (i < nlen && hay[i]) {
+			unsigned char a = (unsigned char)hay[i];
+			unsigned char b = (unsigned char)needle[i];
+			if (a >= 'A' && a <= 'Z')
+				a = (unsigned char)(a + ('a' - 'A'));
+			if (b >= 'A' && b <= 'Z')
+				b = (unsigned char)(b + ('a' - 'A'));
+			if (a != b)
+				break;
+			i++;
+		}
+		if (i == nlen)
+			return true;
+	}
+	return false;
+}
+
+static bool agent_led_is_fault_color(const char *nm)
+{
+	if (!nm)
+		return false;
+	if (agent_str_ci_contains(nm, ":yellow") ||
+	    agent_str_ci_contains(nm, "_yellow") ||
+	    agent_str_ci_contains(nm, ":amber") ||
+	    agent_str_ci_contains(nm, "_amber") ||
+	    agent_str_ci_contains(nm, ":orange") ||
+	    agent_str_ci_contains(nm, "_orange") ||
+	    agent_str_ci_contains(nm, ":red") ||
+	    agent_str_ci_contains(nm, "_red"))
+		return true;
+	if (strncasecmp(nm, "yellow:", 7U) == 0 ||
+	    strncasecmp(nm, "amber:", 6U) == 0 ||
+	    strncasecmp(nm, "orange:", 7U) == 0 ||
+	    strncasecmp(nm, "red:", 4U) == 0)
+		return true;
+	return false;
+}
+
 static bool agent_led_name_exempt(const char *nm)
 {
 	if (!nm)
@@ -641,7 +696,8 @@ static bool agent_led_name_exempt(const char *nm)
 
 static bool agent_panel_leds_state(bool *has_leds_out)
 {
-	DIR *d = opendir("/sys/class/leds");
+	const char *root = agent_led_root();
+	DIR *d = opendir(root);
 	struct dirent *de;
 	bool found = false, any_on = false;
 
@@ -650,12 +706,12 @@ static bool agent_panel_leds_state(bool *has_leds_out)
 	if (!d)
 		return false;
 	while ((de = readdir(d)) != NULL) {
-		char path[160], buf[24];
+		char path[224], buf[24];
 		FILE *fp;
 		if (de->d_name[0] == '.' || agent_led_name_exempt(de->d_name))
 			continue;
-		(void)snprintf(path, sizeof(path), "/sys/class/leds/%.60s/brightness",
-			       de->d_name);
+		(void)snprintf(path, sizeof(path), "%.140s/%.60s/brightness",
+			       root, de->d_name);
 		fp = fopen(path, "r");
 		if (!fp)
 			continue;
@@ -715,6 +771,8 @@ uint32_t zmesh_agent_local_ext_caps(const struct zmesh_agent_ctx *ag)
 		const struct zmesh_agent_backend_ops *ops = active_ops(ag);
 		if (ops && ops->req_beacon)
 			caps |= ZMESH_EXT_CAP_BEACON_REPORT;
+		if (ops && ops->apply_fronthaul)
+			caps |= ZMESH_EXT_CAP_FRONTHAUL_SYNC;
 	}
 #ifndef ZMESH_NO_WSC
 	/* Each WSC TLV of an M2 is applied to the radios of its RF Bands */
@@ -907,7 +965,7 @@ static void agent_led_trigger_active(const char *name, char *out, size_t out_sz)
 	if (!out || out_sz == 0U)
 		return;
 	out[0] = '\0';
-	(void)snprintf(path, sizeof(path), "/sys/class/leds/%.60s/trigger", name);
+	(void)snprintf(path, sizeof(path), "%.120s/%.60s/trigger", agent_led_root(), name);
 	if (!agent_read_str_file(path, buf, sizeof(buf)))
 		return;
 	lb = strchr(buf, '[');
@@ -982,6 +1040,7 @@ static void agent_led_snapshot_attr(FILE *fp, const char *led,
  */
 static void agent_led_snapshot_capture(const char *snap)
 {
+	const char *root = agent_led_root();
 	DIR *d;
 	struct dirent *de;
 	FILE *fp;
@@ -991,17 +1050,17 @@ static void agent_led_snapshot_capture(const char *snap)
 	fp = fopen(snap, "w");
 	if (!fp)
 		return;
-	d = opendir("/sys/class/leds");
+	d = opendir(root);
 	if (d) {
 		while ((de = readdir(d)) != NULL) {
-			char lpath[192], ldir[192], trig[64], bright[32];
+			char lpath[224], ldir[224], trig[64], bright[32];
 			DIR *ad;
 			struct dirent *ae;
 
 			if (de->d_name[0] == '.' || agent_led_name_exempt(de->d_name))
 				continue;
 			(void)snprintf(lpath, sizeof(lpath),
-				       "/sys/class/leds/%.60s/brightness", de->d_name);
+				       "%.140s/%.60s/brightness", root, de->d_name);
 			if (access(lpath, F_OK) != 0)
 				continue;
 			agent_led_trigger_active(de->d_name, trig, sizeof(trig));
@@ -1010,16 +1069,16 @@ static void agent_led_snapshot_capture(const char *snap)
 			fprintf(fp, "L\t%s\t%s\t%s\n", de->d_name,
 				trig[0] ? trig : "none", bright);
 
-			(void)snprintf(ldir, sizeof(ldir), "/sys/class/leds/%.60s", de->d_name);
+			(void)snprintf(ldir, sizeof(ldir), "%.140s/%.60s", root, de->d_name);
 			ad = opendir(ldir);
 			if (!ad)
 				continue;
 			while ((ae = readdir(ad)) != NULL) {
-				char apath[256];
+				char apath[288];
 
 				if (ae->d_name[0] == '.' || agent_led_attr_skip(ae->d_name))
 					continue;
-				(void)snprintf(apath, sizeof(apath), "%.160s/%.60s",
+				(void)snprintf(apath, sizeof(apath), "%.210s/%.60s",
 					       ldir, ae->d_name);
 				agent_led_snapshot_attr(fp, de->d_name, ae->d_name,
 							apath, 0);
@@ -1033,42 +1092,71 @@ static void agent_led_snapshot_capture(const char *snap)
 
 static void agent_led_apply_all(bool on)
 {
-	DIR *d = opendir("/sys/class/leds");
+	const char *root = agent_led_root();
+	DIR *d;
 	struct dirent *de;
+	bool has_normal = false;
 
+	if (on) {
+		d = opendir(root);
+		if (d) {
+			while ((de = readdir(d)) != NULL) {
+				char path[224];
+				if (de->d_name[0] == '.' ||
+				    agent_led_name_exempt(de->d_name) ||
+				    agent_led_is_fault_color(de->d_name))
+					continue;
+				(void)snprintf(path, sizeof(path),
+					       "%.140s/%.60s/brightness",
+					       root, de->d_name);
+				if (access(path, F_OK) == 0) {
+					has_normal = true;
+					break;
+				}
+			}
+			closedir(d);
+		}
+	}
+
+	d = opendir(root);
 	if (!d)
 		return;
 	while ((de = readdir(d)) != NULL) {
-		char path[192], mb[32];
+		char path[224], mb[32];
+		bool force_off = false;
 		if (de->d_name[0] == '.' || agent_led_name_exempt(de->d_name))
 			continue;
-		(void)snprintf(path, sizeof(path), "/sys/class/leds/%.60s/brightness",
-			       de->d_name);
+		(void)snprintf(path, sizeof(path), "%.140s/%.60s/brightness",
+			       root, de->d_name);
 		if (access(path, F_OK) != 0)
 			continue;
+		/* Avoid lighting mutually exclusive fault/yellow LEDs (e.g. MiWiFi) */
+		if (on && has_normal && agent_led_is_fault_color(de->d_name))
+			force_off = true;
 		(void)snprintf(path, sizeof(path),
-			       "/sys/class/leds/%.60s/max_brightness", de->d_name);
+			       "%.140s/%.60s/max_brightness", root, de->d_name);
 		if (!agent_read_str_file(path, mb, sizeof(mb)) || !mb[0])
 			(void)snprintf(mb, sizeof(mb), "1");
-		(void)snprintf(path, sizeof(path), "/sys/class/leds/%.60s/trigger",
-			       de->d_name);
+		(void)snprintf(path, sizeof(path), "%.140s/%.60s/trigger",
+			       root, de->d_name);
 		agent_write_str_file(path, "none");
-		(void)snprintf(path, sizeof(path), "/sys/class/leds/%.60s/brightness",
-			       de->d_name);
-		agent_write_str_file(path, on ? mb : "0");
+		(void)snprintf(path, sizeof(path), "%.140s/%.60s/brightness",
+			       root, de->d_name);
+		agent_write_str_file(path, (on && !force_off) ? mb : "0");
 	}
 	closedir(d);
 }
 
 static bool agent_led_restore_pass(const char *snap, char tag, bool only_devname)
 {
+	const char *root = agent_led_root();
 	FILE *fp = fopen(snap, "r");
 	char line[256];
 
 	if (!fp)
 		return false;
 	while (fgets(line, sizeof(line), fp)) {
-		char name[64], key[64], val[64], path[192];
+		char name[64], key[64], val[64], path[256];
 		int n;
 
 		if (tag == 'L')
@@ -1083,7 +1171,7 @@ static bool agent_led_restore_pass(const char *snap, char tag, bool only_devname
 			/* key = trigger, val = brightness */
 			if (strcmp(key, "none") != 0) {
 				(void)snprintf(path, sizeof(path),
-					       "/sys/class/leds/%.60s/trigger", name);
+					       "%.120s/%.60s/trigger", root, name);
 				agent_write_str_file(path, key);
 			}
 		} else {
@@ -1092,7 +1180,7 @@ static bool agent_led_restore_pass(const char *snap, char tag, bool only_devname
 			if (only_devname != is_devname)
 				continue;
 			(void)snprintf(path, sizeof(path),
-				       "/sys/class/leds/%.60s/%.60s", name, key);
+				       "%.120s/%.60s/%.60s", root, name, key);
 			agent_write_str_file(path, val);
 		}
 	}
@@ -1102,19 +1190,20 @@ static bool agent_led_restore_pass(const char *snap, char tag, bool only_devname
 
 static void agent_led_restore_brightness(const char *snap)
 {
+	const char *root = agent_led_root();
 	FILE *fp = fopen(snap, "r");
 	char line[256];
 
 	if (!fp)
 		return;
 	while (fgets(line, sizeof(line), fp)) {
-		char name[64], trig[64], bright[64], path[192];
+		char name[64], trig[64], bright[64], path[256];
 
 		if (sscanf(line, "L\t%63[^\t]\t%63[^\t]\t%63[^\n]",
 			   name, trig, bright) != 3)
 			continue;
 		(void)snprintf(path, sizeof(path),
-			       "/sys/class/leds/%.60s/brightness", name);
+			       "%.120s/%.60s/brightness", root, name);
 		agent_write_str_file(path, bright);
 	}
 	fclose(fp);
@@ -1158,7 +1247,7 @@ static void agent_led_locate_child(const char *snap, unsigned int secs)
 static zmesh_err_t agent_led_ctrl(const struct zmesh_agent_ctx *ag, uint8_t mode,
 				  uint16_t secs, char *log, size_t log_sz)
 {
-	char snap[128], pidp[128], pidbuf[32];
+	char snap[128], lsnap[128], pidp[128], pidbuf[32];
 	pid_t pid;
 
 	if (!agent_has_panel_leds()) {
@@ -1167,22 +1256,28 @@ static zmesh_err_t agent_led_ctrl(const struct zmesh_agent_ctx *ag, uint8_t mode
 		return ZMESH_ERR_UNSUPPORTED;
 	}
 	(void)snprintf(snap, sizeof(snap), "%s/led-snap", ag->work_dir);
+	(void)snprintf(lsnap, sizeof(lsnap), "%s/led-locate.snap", ag->work_dir);
 	(void)snprintf(pidp, sizeof(pidp), "%s/led-locate.pid", ag->work_dir);
 	if (agent_read_str_file(pidp, pidbuf, sizeof(pidbuf))) {
 		pid_t old = (pid_t)strtol(pidbuf, NULL, 10);
-		if (old > 1)
+		if (old > 1) {
+			int st = 0;
 			(void)kill(old, SIGTERM);
+			(void)waitpid(old, &st, WNOHANG);
+		}
 		(void)unlink(pidp);
+		(void)unlink(lsnap);
 	}
 	if (mode == 2U) {
-		agent_led_snapshot_capture(snap);
+		(void)unlink(lsnap);
+		agent_led_snapshot_capture(lsnap);
 		if (secs == 0U)
 			secs = 8U;
 		if (secs > 60U)
 			secs = 60U;
 		pid = fork();
 		if (pid == 0)
-			agent_led_locate_child(snap, secs);
+			agent_led_locate_child(lsnap, secs);
 		if (pid > 0) {
 			char pb[24];
 			(void)snprintf(pb, sizeof(pb), "%ld\n", (long)pid);
@@ -1621,6 +1716,36 @@ static zmesh_err_t handle_ext_vendor_cmd(struct zmesh_agent_ctx *ag,
 			(void)zmesh_agent_apply_radio_cfg(ag, &rcfg, log_buf,
 							  sizeof(log_buf));
 			return ZMESH_OK;
+		}
+	}
+
+	{
+		const uint8_t *p_fh;
+		size_t fh_len = 0U;
+
+		p_fh = zmesh_ext_find_sub(tlvs, ZMESH_EXT_SUB_FRONTHAUL_SYNC,
+					  NULL, &fh_len);
+		if (p_fh) {
+			if (!ag->controller_pinned ||
+			    memcmp(src_mac, ag->controller_mac, 6U) != 0)
+				return ZMESH_ERR_AUTH;
+			if (zmesh_ext_parse_fronthaul_sync(p_fh, fh_len,
+							   &ag->fh_scratch) == ZMESH_OK) {
+				const struct zmesh_agent_backend_ops *ops = active_ops(ag);
+				log_buf[0] = '\0';
+				if (ops && ops->apply_fronthaul) {
+					zmesh_err_t frc = ops->apply_fronthaul(&ag->fh_scratch,
+									       log_buf,
+									       sizeof(log_buf));
+					if (frc == ZMESH_OK)
+						(void)zmesh_agent_refresh_telemetry(ag);
+					if (log_buf[0])
+						(void)snprintf(ag->last_log, sizeof(ag->last_log),
+							       "%s", log_buf);
+				}
+				zmesh_wipe_secret(&ag->fh_scratch, sizeof(ag->fh_scratch));
+				return ZMESH_OK;
+			}
 		}
 	}
 
@@ -2102,6 +2227,11 @@ zmesh_err_t zmesh_agent_handle_cmdu(struct zmesh_agent_ctx *ag,
 		rc = zmesh_1905_build_ap_metrics_resp(reply_buf, reply_cap, reply_len,
 						      hdr.mid, ag->radios, ag->radio_count,
 						      ag->stas, ag->sta_count);
+		if (rc == ZMESH_OK &&
+		    ag->proto_mode == ZMESH_PROTO_MODE_ZMESH_EXT &&
+		    ag->sta_count > 0U)
+			(void)zmesh_1905_append_sta_phy(reply_buf, reply_cap, reply_len,
+							ag->stas, ag->sta_count);
 		if (rc == ZMESH_OK)
 			ag->tx_frames++;
 		return rc;
@@ -2148,8 +2278,13 @@ zmesh_err_t zmesh_agent_handle_cmdu(struct zmesh_agent_ctx *ag,
 			(void)zmesh_cmdu_put_tlv(&w, ZMESH_TLV_ASSOC_STA_LINK_METRIC,
 						 slm, sizeof(slm));
 		}
-		if (zmesh_cmdu_finish(&w, reply_len) == ZMESH_OK)
+		if (zmesh_cmdu_finish(&w, reply_len) == ZMESH_OK) {
+			if (ag->proto_mode == ZMESH_PROTO_MODE_ZMESH_EXT &&
+			    ag->sta_count > 0U)
+				(void)zmesh_1905_append_sta_phy(reply_buf, reply_cap, reply_len,
+								ag->stas, ag->sta_count);
 			ag->tx_frames++;
+		}
 		return ZMESH_OK;
 	}
 

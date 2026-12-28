@@ -100,6 +100,7 @@ struct zmesh_radio_ir {
 	uint8_t         max_nss;
 	int8_t          txpower_dbm;
 	bool            aux_iot;
+	bool            disabled;
 	zmesh_dialect_t dialect;
 	char            phy_name[16];  /* e.g. wifi0 / phy0 */
 	char            ifname[16];    /* primary AP VAP e.g. ath0 */
@@ -117,6 +118,7 @@ struct zmesh_sta_metric_ir {
 	uint16_t tx_mbps;
 	uint16_t rx_mbps;
 	uint32_t online_sec;
+	uint8_t  phy_gen;     /* 0=unknown, 1=legacy, 4=11n, 5=11ac, 6=11ax, 7=11be */
 };
 
 struct zmesh_node_ir {
